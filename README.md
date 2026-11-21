@@ -1,4 +1,4 @@
-# trash-cli: FreeDesktop trash can CLI implemented in C
+# lean-trash-cli: FreeDesktop trash can CLI implemented in C
 
 A feature-complete rewrite of [the original trash-cli][py] in a language
 more suited to systems programming. Its purpose is to surpass the original
