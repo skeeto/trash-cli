@@ -39,7 +39,8 @@ typedef ptrdiff_t iz;
 typedef size_t    uz;
 
 #define countof(a) (iz)(sizeof(a) / sizeof(*(a)))
-#define affirm(c)  while (!(c)) __builtin_unreachable()
+#define affirm(c)  while (!(c)) __builtin_trap()   // a broken invariant
+                                                   // stops, never runs on
 #define S(s)       (Str){(u8 *)s, sizeof(s)-1}
 #define STR(s)     {(u8 *)s, sizeof(s)-1}
 #define xset(d, c, n) __builtin_memset(d, c, n)
@@ -78,11 +79,14 @@ typedef struct {
     i32 kind;
     u32 mode;   // permission and flag bits: st_mode & 07777
     i64 size;
+    i64 atime;  // nanoseconds since the epoch
+    i64 mtime;
 } Stat;
 
 typedef struct {
     i32 year, month, day;
     i32 hour, min, sec;
+    i32 usec;   // only the clock has a fraction; dates parse without one
 } DateTime;
 
 typedef struct {
@@ -149,10 +153,27 @@ static i32                os_getuid(Os *);
 static void               os_now(Os *, DateTime *);
 // Every passwd account, linked through User.next, built in *a.
 static User               *os_users(Os *, Arena *a);
-// A directory's entries in readdir order, built in *a; 0 on error.
 // A directory's entries in readdir order, built in *a; *ok is 0 only on
 // failure (an empty directory yields no entries with *ok set to 1).
 static DirEnt             *os_listdir(Os *, Arena *a, Str path, b32 *ok);
+// Directory-relative calls for walking a tree without following symlinks.
+// A dirfd of OS_CWD resolves name like a plain path, as AT_FDCWD does.
+enum : i32 { OS_CWD = -100 };
+// Opens a directory for listing; a final symlink fails (O_NOFOLLOW).
+static i32                os_opendirat(Os *, i32 dirfd, Arena scratch,
+                                       Str name);
+static b32                os_fstat(Os *, i32 fd, Stat *);
+// lstat of name relative to dirfd.
+static b32                os_lstatat(Os *, i32 dirfd, Arena scratch, Str name,
+                                     Stat *);
+// unlinkat(2); isdir removes an empty directory (AT_REMOVEDIR).
+static b32                os_unlinkat(Os *, i32 dirfd, Arena scratch, Str name,
+                                      b32 isdir);
+static b32                os_fchmod(Os *, i32 fd, u32 mode);
+// Sets the access and modification times st holds, on a symlink itself.
+static b32                os_utimens(Os *, Arena scratch, Str path, Stat *st);
+// The entries of a directory opened by os_opendirat, built in *a.
+static DirEnt             *os_listdirfd(Os *, Arena *a, i32 fd, b32 *ok);
 static i32                os_errno(Os *);
 // Static error text for an errno; no allocation.
 static Str                os_strerror(Os *, i32 err);
@@ -433,6 +454,9 @@ typedef struct {
     i32 fd;
     iz  len;
     b32 err;
+    i32 errnum;    // errno of the failed write
+    b32 linebuf;   // flush at each newline, as Python's stderr (and a
+                   // terminal stdout) is line buffered
     u8  buf[1<<14];
 } Output;
 
@@ -448,6 +472,9 @@ static void flush(Output *b)
 {
     if (!b->err && b->len) {
         b->err |= !os_write(b->os, b->fd, b->buf, b->len);
+        if (b->err) {
+            b->errnum = os_errno(b->os);
+        }
         b->len = 0;
     }
 }
@@ -463,6 +490,9 @@ static void print(Output *b, Str s)
         if (b->len == countof(b->buf)) {
             flush(b);
         }
+    }
+    if (b->linebuf && s.len && __builtin_memchr(s.data, '\n', (uz)s.len)) {
+        flush(b);
     }
 }
 
@@ -623,6 +653,16 @@ static Str dirname(Str p)
     return head;
 }
 
+// os.path.dirname exactly: "" for a name without a slash, for messages
+// (dirname gives "." there, which the file calls need).
+static Str pydirname(Str p)
+{
+    if (!p.len || !__builtin_memchr(p.data, '/', (uz)p.len)) {
+        return S("");
+    }
+    return dirname(p);
+}
+
 // Python's os.path.join of two parts; an empty tail still adds the slash.
 static Str join(Arena *a, Str head, Str tail)
 {
@@ -732,10 +772,11 @@ static Str rjoin(Arena *a, b32 rooted, Str *res, iz n, Str c)
     return span(d, e);
 }
 
+// os.path.ismount: a symlink never is one, even to a mount point.
 static b32 ismountpoint(Os *os, Arena scratch, Str path)
 {
     Stat s1 = {}, s2 = {};
-    if (!os_stat(os, scratch, path, 1, &s1)) {
+    if (!os_stat(os, scratch, path, 0, &s1) || s1.kind == KIND_LINK) {
         return 0;
     }
     Str up = join(&scratch, path, S(".."));
@@ -1302,6 +1343,7 @@ static b32 parse_datetime(Str s, DateTime *out)
     out->hour  = v[DF_H];
     out->min   = v[DF_MIN];
     out->sec   = v[DF_S];
+    out->usec  = 0;
     return 1;
 }
 
@@ -1424,9 +1466,21 @@ typedef struct {
     Str     prog;   // persona: basename of argv[0]
 } Ctx;
 
+// A failed write to stdout fails the command, as the OSError from print()
+// ends upstream with status 1.
 [[noreturn]] static void finish(Ctx *c, i32 status)
 {
     flush(c->out);
+    if (c->out->err && !status) {
+        Str m = concat(c->perm, S("[Errno "), istr(c->perm, c->out->errnum));
+        m = concat(c->perm, m, S("] "));
+        m = concat(c->perm, m, os_strerror(c->os, c->out->errnum));
+        print(c->err, c->prog);
+        print(c->err, S(": "));
+        print(c->err, m);
+        print(c->err, S("\n"));
+        status = 1;
+    }
     flush(c->err);
     os_exit(c->os, status);
 }
@@ -1595,6 +1649,9 @@ static Str realpath_(Ctx *c, Arena *a, Arena scratch, Str p)
     }
 
     if (rooted) {
+        if (!rn) {
+            return S("/");   // the root keeps its only separator
+        }
         Str r = rjoin(a, 1, res, rn, S(""));
         return takehead(r, r.len - 1);   // drop the trailing separator
     }
@@ -2919,22 +2976,33 @@ static b32 home_trash(Ctx *c, Arena *a, Str *out)
         return 1;
     }
     Str h = os_getenv(c->os, S("HOME"));
-    if (h.data && h.len) {
+    if (h.data) {   // presence only, as upstream: "" gives /.local/...
         *out = concat(a, h, S("/.local/share/Trash"));
         return 1;
     }
     return 0;
 }
 
+static Str trimspace(Str s)
+{
+    while (s.len && (s.data[0] == ' ' || s.data[0] == '\t'
+                     || s.data[0] == '\r')) {
+        s = cuthead(s, 1);
+    }
+    while (s.len && (s.data[s.len-1] == ' ' || s.data[s.len-1] == '\t'
+                     || s.data[s.len-1] == '\r')) {
+        s = cuttail(s, 1);
+    }
+    return s;
+}
+
+// Upstream's accepted non-physical filesystem types.
 static b32 mountfstype_ok(Str fs)
 {
     static const Str ok[] = {
-        STR("nfs"), STR("nfs4"), STR("p9"), STR("btrfs"),
+        STR("nfs"), STR("nfs4"), STR("p9"), STR("btrfs"), STR("fuse"),
         STR("fuse.glusterfs"), STR("fuse.mergerfs"), STR("fuse.gocryptfs"),
     };
-    if (startswith(fs, S("fuse"))) {
-        return 1;
-    }
     for (iz k = 0; k < (iz)countof(ok); k++) {
         if (equals(ok[k], fs)) {
             return 1;
@@ -2971,7 +3039,7 @@ static Str unescape_mount(Arena *a, Str s)
 
 // The volume list: TRASH_VOLUMES when set and non-empty, otherwise the
 // system mount table filtered to real filesystems (spec 4.4).
-static Strs volumes_list(Ctx *c, Arena *a, Arena)
+static Strs volumes_list(Ctx *c, Arena *a, Arena scratch)
 {
     Str env = os_getenv(c->os, S("TRASH_VOLUMES"));
     if (env.data && env.len) {
@@ -3004,6 +3072,11 @@ static Strs volumes_list(Ctx *c, Arena *a, Arena)
     }
     iz *seen = new(a, tcap, iz);
 
+    // The mount table, split into fields.
+    Str *devs = new(&scratch, nlines, Str);
+    Str *mnts = new(&scratch, nlines, Str);
+    Str *fss  = new(&scratch, nlines, Str);
+    iz   nm   = 0;
     for (Cut lc = {.tail=content, .ok=1}; lc.ok;) {
         lc       = cut(lc.tail, '\n');
         Str line = lc.head;
@@ -3019,12 +3092,52 @@ static Strs volumes_list(Ctx *c, Arena *a, Arena)
         if (nf < 3) {
             continue;
         }
-        Str dev  = unescape_mount(a, fields[0]);
-        Str mnt  = unescape_mount(a, fields[1]);
-        Str fs   = fields[2];
+        devs[nm] = unescape_mount(&scratch, fields[0]);
+        mnts[nm] = unescape_mount(a, fields[1]);
+        fss[nm]  = fields[2];
+        nm++;
+    }
+
+    // Physical filesystem types, as psutil.disk_partitions() finds them:
+    // the types /proc/filesystems lists without "nodev", plus zfs, that
+    // some mount with a device uses.  Without /proc/filesystems, a device
+    // under /dev stands in.
+    Str  fslist;
+    b32  haveproc = readall(c->os, &scratch, S("/proc/filesystems"), &fslist);
+    Str *phys     = new(&scratch, nm + 1, Str);
+    iz   nphys    = 0;
+    for (iz m = 0; m < nm; m++) {
+        b32 physical = 0;
+        if (!haveproc) {
+            physical = startswith(devs[m], S("/dev/"))
+                    || equals(fss[m], S("zfs"));
+        } else if (devs[m].len && !equals(devs[m], S("none"))) {
+            for (Cut lc = {.tail=fslist, .ok=1}; lc.ok && !physical;) {
+                lc = cut(lc.tail, '\n');
+                Cut w = cut(lc.head, '\t');
+                Str nodev = trimspace(w.head);
+                Str type  = trimspace(w.ok ? w.tail : w.head);
+                physical  = equals(type, fss[m])
+                         && (!nodev.len || !w.ok || equals(type, S("zfs")));
+            }
+        }
+        b32 dup = 0;
+        for (iz k = 0; k < nphys && !dup; k++) {
+            dup = equals(phys[k], fss[m]);
+        }
+        if (physical && !dup) {
+            phys[nphys++] = fss[m];
+        }
+    }
+
+    for (iz m = 0; m < nm; m++) {
+        Str mnt  = mnts[m];
+        Str fs   = fss[m];
         b32 keep = mountfstype_ok(fs)
-                || startswith(dev, S("/dev/"))
                 || (equals(fs, S("tmpfs")) && equals(mnt, S("/tmp")));
+        for (iz k = 0; k < nphys && !keep; k++) {
+            keep = equals(phys[k], fs);
+        }
         if (!keep) {
             continue;
         }
@@ -3159,16 +3272,72 @@ static Str describe(Arena *, Os *, Arena, Str arg, Stat *st,
     }
 }
 
-// Renders "[Errno N] <strerror>: '<path>'" as a string.
+// Renders "[Errno N] <strerror>: <repr of path>" as str(OSError) does.
 static Str errtext(Arena *a, Os *os, i32 err, Str path)
 {
     Str s = concat(a, S("[Errno "), istr(a, err));
     s = concat(a, s, S("] "));
     s = concat(a, s, os_strerror(os, err));
-    s = concat(a, s, S(": '"));
-    s = concat(a, s, path);
-    s = concat(a, s, S("'"));
+    s = concat(a, s, S(": "));
+    s = concat(a, s, pyrepr(a, path));
     return s;
+}
+
+// Empties the directory open as fd, which lstat found as *want.  Every step
+// goes through directory descriptors and O_NOFOLLOW, so a directory swapped
+// for a symlink mid-walk cannot redirect the removal outside the tree (as
+// shutil.rmtree's fd-based walk).  A directory the user owns but lacks
+// write or search access to, such as a read-only tree trash-put accepted
+// (spec 5.6), is opened up first: it is about to go.
+static b32 rmtree_fd(Ctx *c, Arena scratch, i32 fd, Stat *want)
+{
+    Os *os = c->os;
+    Stat got = {};
+    if (!os_fstat(os, fd, &got)) {
+        return 0;
+    }
+    if (got.kind != KIND_DIR || got.dev != want->dev
+        || got.ino != want->ino) {
+        return 0;   // replaced between the lstat and the open
+    }
+    if ((got.mode & 0700) != 0700) {
+        os_fchmod(os, fd, got.mode | 0700);   // best effort
+    }
+    Arena t       = scratch;
+    b32 ok;
+    DirEnt *ents  = os_listdirfd(os, &t, fd, &ok);
+    if (!ok) {
+        return 0;
+    }
+    for (DirEnt *e = ents; e; e = e->next) {
+        Arena tc = t;   // fresh: past ents, so children cannot clobber them
+        Stat es  = {};
+        if (!os_lstatat(os, fd, tc, e->name, &es)) {
+            if (os_errno(os) == ENOENT) {
+                continue;
+            }
+            return 0;
+        }
+        if (es.kind == KIND_DIR) {
+            i32 cfd = os_opendirat(os, fd, tc, e->name);
+            if (cfd < 0) {
+                // An unreadable directory goes only if it is empty.
+                if (!os_unlinkat(os, fd, tc, e->name, 1)) {
+                    return 0;
+                }
+                continue;
+            }
+            b32 emptied = rmtree_fd(c, tc, cfd, &es);
+            os_close(os, cfd);
+            if (!emptied || !os_unlinkat(os, fd, tc, e->name, 1)) {
+                return 0;
+            }
+        } else if (!os_unlinkat(os, fd, tc, e->name, 0)
+                   && os_errno(os) != ENOENT) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // rm -r without following symlinks.  1 when the path is gone.
@@ -3179,21 +3348,16 @@ static b32 rmtree(Ctx *c, Arena scratch, Str path)
     if (!os_stat(os, scratch, path, 0, &st)) {
         return os_errno(os) == ENOENT;   // gone is gone
     }
-    if (st.kind == KIND_DIR) {
-        Arena t       = scratch;
-        b32 ok;
-        DirEnt *ents  = os_listdir(os, &t, path, &ok);
-        if (ok && ents) {
-            for (DirEnt *e = ents; e; e = e->next) {
-                Arena tc = t;   // fresh: past ents, so children cannot
-                if (!rmtree(c, tc, join(&tc, path, e->name))) {   // clobber
-                    return 0;
-                }
-            }
-        }
-        return os_rmdir(os, scratch, path);
+    if (st.kind != KIND_DIR) {
+        return os_unlink(os, scratch, path);
     }
-    return os_unlink(os, scratch, path);
+    i32 fd = os_opendirat(os, OS_CWD, scratch, path);
+    if (fd < 0) {
+        return os_rmdir(os, scratch, path);   // only if empty
+    }
+    b32 emptied = rmtree_fd(c, scratch, fd, &st);
+    os_close(os, fd);
+    return emptied && os_rmdir(os, scratch, path);
 }
 
 // unlink(2) with a recursive fallback, like os.remove falling back to
@@ -3251,7 +3415,8 @@ static b32 copy_file(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
 }
 
 // Copies a file, symlink or directory tree, leaving the source alone
-// (copytree with symlinks=True).  A directory is created writable and given
+// (copytree with symlinks=True and copy2): modes, including the set-id and
+// sticky bits, and timestamps are kept, best effort, as copystat does.  A directory is created writable and given
 // the source's mode once it is filled, so a read-only one can be copied.
 static b32 copy_path(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
                      Str *preason)
@@ -3273,6 +3438,7 @@ static b32 copy_path(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
             *preason = errtext(a, os, os_errno(os), dst);
             return 0;
         }
+        os_utimens(os, scratch, dst, &ss);   // copystat, not following
         return 1;
     }
     case KIND_DIR: {
@@ -3295,7 +3461,8 @@ static b32 copy_path(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
                 return 0;
             }
         }
-        os_chmod(os, scratch, dst, ss.mode);
+        os_chmod(os, scratch, dst, ss.mode);   // copystat, once filled
+        os_utimens(os, scratch, dst, &ss);
         return 1;
     }
     case KIND_FILE: {
@@ -3303,7 +3470,12 @@ static b32 copy_path(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
         if (os_stat(os, scratch, dst, 0, &ds) && ds.kind != KIND_DIR) {
             os_unlink(os, scratch, dst);
         }
-        return copy_file(c, a, scratch, src, dst, ss.mode, preason);
+        if (!copy_file(c, a, scratch, src, dst, ss.mode, preason)) {
+            return 0;
+        }
+        os_chmod(os, scratch, dst, ss.mode);   // copy2's copystat: the
+        os_utimens(os, scratch, dst, &ss);     // umask and times undone
+        return 1;
     }
     case KIND_FIFO:
         *preason = concat(a, concat(a, S("`"), src), S("` is a named pipe"));
@@ -3314,23 +3486,72 @@ static b32 copy_path(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
     }
 }
 
+// shutil._destinsrc for a directory src: dst is src or lies below it.  Real
+// paths are compared as well as absolute ones, so a symlinked spelling of
+// either cannot send the copy fallback into its own output.
+static b32 destinsrc(Ctx *c, Arena *a, Arena scratch, Str src, Str dst)
+{
+    Stat st = {};
+    if (!os_stat(c->os, scratch, src, 0, &st) || st.kind != KIND_DIR) {
+        return 0;
+    }
+    for (i32 pass = 0; pass < 2; pass++) {
+        Str s, d;
+        if (pass) {
+            s = realpath_(c, a, scratch, src);
+            d = realpath_(c, a, scratch, dst);
+        } else {
+            s = abspath_(c, a, src);
+            d = abspath_(c, a, dst);
+        }
+        if (!endswith(s, S("/"))) {
+            s = concat(a, s, S("/"));
+        }
+        if (!endswith(d, S("/"))) {
+            d = concat(a, d, S("/"));
+        }
+        if (startswith(d, s)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+enum : i32 {
+    MV_FAILED = 0,   // nothing moved; a partial copy may need dropping
+    MV_DONE,
+    MV_COPIED,       // dst is a complete copy, but the source directory
+                     // could not be removed fully: dst holds the only
+                     // complete copy and must be kept
+};
+
 // rename(2) when possible; when it fails for any reason, copy then remove
 // the source, like shutil.move.  The error reported is that of the fallback,
 // as there.  A failed copy leaves the source whole.
-static b32 move_path(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
+static i32 move_path(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
                      Str *preason)
 {
     if (os_rename(c->os, scratch, src, dst)) {
-        return 1;
+        return MV_DONE;
+    }
+    if (destinsrc(c, a, scratch, src, dst)) {
+        Str m = concat(a, S("Cannot move a directory '"), src);
+        m = concat(a, m, S("' into itself '"));
+        m = concat(a, m, dst);
+        *preason = concat(a, m, S("'."));
+        return MV_FAILED;
     }
     if (!copy_path(c, a, scratch, src, dst, preason)) {
-        return 0;
+        return MV_FAILED;
     }
+    Stat st = {};
+    b32 isdir = os_stat(c->os, scratch, src, 0, &st) && st.kind == KIND_DIR;
     if (!remove_path(c, scratch, src)) {
         *preason = errtext(a, c->os, os_errno(c->os), src);
-        return 0;
+        // Removing a file is all or nothing; a tree may be half gone.
+        return isdir ? MV_COPIED : MV_FAILED;
     }
-    return 1;
+    return MV_DONE;
 }
 
 // entries_if_dir_exists: a directory that cannot even be stat'ed (missing,
@@ -3483,21 +3704,22 @@ static i32 write_trashinfo(Ctx *c, Arena *a, Arena scratch, Str trashdir,
         }
         Str infopath = join(a, join(a, trashdir, S("info")),
                             concat(a, base, after));
+        // The contents are built before the file exists, so running out of
+        // memory cannot leave an empty info file behind.
+        Str body = concat(a, S("[Trash Info]\nPath="),
+                          percentencode(a, origloc));
+        body = concat(a, body, S("\nDeletionDate="));
+        body = concat(a, body, format_datetime(a, now, '-', 'T'));
+        body = concat(a, body, S("\n"));
         i32 fd = os_open(c->os, scratch, infopath, 1, 0600);
         i32 err = 0;
         if (fd >= 0) {
-            Output *b = newoutput(a, c->os, fd);
-            print(b, S("[Trash Info]\nPath="));
-            print(b, percentencode(a, origloc));
-            print(b, S("\nDeletionDate="));
-            print(b, format_datetime(a, now, '-', 'T'));
-            print(b, S("\n"));
-            flush(b);
-            if (b->err) {
+            b32 bad = !os_write(c->os, fd, body.data, body.len);
+            if (bad) {
                 err = os_errno(c->os);
             }
             os_close(c->os, fd);
-            if (!b->err) {
+            if (!bad) {
                 *outinfo  = infopath;
                 *outfiles = files;
                 return 0;
@@ -3735,7 +3957,7 @@ static void put_one_file(Ctx *c, Arena *a, Arena scratch, Str arg, PutFlags f,
                                 "not be a symlink, trash-dir: ");
             m = concat(a, m, normpath(a, cd->td));
             m = concat(a, m, S(", parent: "));
-            m = concat(a, m, dirname(cd->td));
+            m = concat(a, m, pydirname(cd->td));
             reason = m;
         } else if (cd->check == CHECK_TOPDIR) {
             Str p = dirname(cd->td);
@@ -3792,9 +4014,9 @@ static void put_one_file(Ctx *c, Arena *a, Arena scratch, Str arg, PutFlags f,
             Str epath;
             Str td   = cd->td;
             b32 bad  = makedirs(c, scratch, td, 0700, &err, &epath)
-                    || makedirs(c, scratch, join(a, td, S("info")), 0700,
-                                &err, &epath)
                     || makedirs(c, scratch, join(a, td, S("files")), 0700,
+                                &err, &epath)
+                    || makedirs(c, scratch, join(a, td, S("info")), 0700,
                                 &err, &epath);
             if (bad) {
                 reason = concat(a, S("error during directory creation: "),
@@ -3821,8 +4043,10 @@ static void put_one_file(Ctx *c, Arena *a, Arena scratch, Str arg, PutFlags f,
                     putlog(c, a, m);
                 }
                 Str why = {};
-                if (trash_rename(c, scratch, np, files, &st)
-                    || move_path(c, a, scratch, np, files, &why)) {
+                i32 mv  = trash_rename(c, scratch, np, files, &st)
+                        ? MV_DONE
+                        : move_path(c, a, scratch, np, files, &why);
+                if (mv != MV_FAILED) {
                     trashed = 1;
                     if (f.verbose >= 1) {
                         Str m =  S("'");
@@ -3832,7 +4056,19 @@ static void put_one_file(Ctx *c, Arena *a, Arena scratch, Str arg, PutFlags f,
                                                 pe->no_shrink));
                         putlog(c, a, m);
                     }
-                } else {
+                }
+                if (mv == MV_COPIED) {
+                    // The trash holds the complete copy; what is left of
+                    // the original stays for the user to look at.
+                    Str m = S("'");
+                    m = concat(a, m, raw);
+                    m = concat(a, m, S("' was copied to "));
+                    m = concat(a, m, files);
+                    m = concat(a, m, S(" but could not be removed fully: "));
+                    m = concat(a, m, why);
+                    putlog(c, a, m);
+                    *pfailed = 1;
+                } else if (mv == MV_FAILED) {
                     // Drop a partial copy: no unremovable file may stay.
                     if (lexists(os, scratch, files)) {
                         remove_path(c, scratch, files);
@@ -4009,7 +4245,11 @@ static i32 cmd_put(Ctx *c, iz argc, Str *argv)
 
     b32 failed = 0;
     for (iz i = 0; i < p.npos; i++) {
-        put_one_file(c, a, c->scratch, p.pos[i], f, uid, &pe, &lr, &failed);
+        // Nothing a file allocates outlives it: its messages are already
+        // in the output buffers, so any number of files fits.
+        Arena perfile = *a;
+        put_one_file(c, &perfile, c->scratch, p.pos[i], f, uid, &pe, &lr,
+                     &failed);
     }
     finish(c, failed ? 74 : 0);
 }
@@ -4252,7 +4492,7 @@ static i32 cmd_list(Ctx *c, iz argc, Str *argv)
             finish(c, 0);
         }
         b32 quoting = os_isatty(c->os, 1)
-                   && !os_getenv(c->os, S("TRASH_RAW_OUTPUT")).data;
+                   && !os_getenv(c->os, S("TRASH_RAW_OUTPUT")).len;
         if (list_entries(c, a, c->scratch, one, optgiven(&p, LIST_SIZE),
                          optgiven(&p, LIST_FILES), quoting, 0)) {
             finish(c, 1);
@@ -4288,7 +4528,7 @@ static i32 cmd_list(Ctx *c, iz argc, Str *argv)
         }
     }
     b32 quoting = os_isatty(c->os, 1)
-               && !os_getenv(c->os, S("TRASH_RAW_OUTPUT")).data;
+               && !os_getenv(c->os, S("TRASH_RAW_OUTPUT")).len;
     if (list_entries(c, a, c->scratch, s, optgiven(&p, LIST_SIZE),
                      optgiven(&p, LIST_FILES), quoting,
                      optgiven(&p, LIST_ALLUSERS))) {
@@ -4306,7 +4546,7 @@ enum { RES_HELP, RES_COMPLETION, RES_PATH, RES_SORT, RES_TRASHDIR,
 typedef struct {
     Str      loc;       // original location, decoded and joined
     Str      infopath;
-    Str      backup;
+    Str      tdn;       // the trash dir, shared: backuppath() when needed
     Str      key;       // --sort path: location followed by the date text
     b32      has_date;
     DateTime date;
@@ -4410,6 +4650,7 @@ static void restore_collect(Ctx *c, Arena *a, Arena scratch, ScanEv *dirs,
         }
         b32 voltrash = !equals(ev->volume, S("/"))
                     && is_volume_trash(a, ev->path, ev->volume);
+        Str keeptdn  = {};   // one copy per trash dir, made on its first hit
         for (DirEnt *ent = ents; ent; ent = ent->next) {
             Arena te = td;
             if (!endswith(ent->name, S(".trashinfo"))) {
@@ -4459,7 +4700,10 @@ static void restore_collect(Ctx *c, Arena *a, Arena scratch, ScanEv *dirs,
             ResCand rc = {};
             rc.loc      = clone(a, loc);
             rc.infopath = clone(a, infopath);
-            rc.backup   = clone(a, backuppath(&te, tdn, ent->name));
+            if (!keeptdn.data) {
+                keeptdn = clone(a, tdn);
+            }
+            rc.tdn      = keeptdn;
             rc.has_date = ti.has_date;
             rc.date     = ti.date;
             respush(out, a, rc);
@@ -4670,16 +4914,10 @@ static i32 cmd_restore(Ctx *c, iz argc, Str *argv)
     } else {
         s = scan_trash_dirs(c, a, c->scratch,
                             (ScanOpts){.uid = os_getuid(c->os), .homevol = 1});
+        // A .Trash/$uid with a bad parent is skipped silently, as upstream's
+        // restore does; only the trust checks are reported.
         for (ScanEv *ev = s.events; ev; ev = ev->next) {
-            if (ev->kind == EV_SKIP_STICKY) {
-                say(c, c->err,
-                    concat(a, S("TrashDir skipped because parent not "
-                                "sticky: "), ev->path));
-            } else if (ev->kind == EV_SKIP_SYMLINK) {
-                say(c, c->err,
-                    concat(a, S("TrashDir skipped because parent is "
-                                "symlink: "), ev->path));
-            } else if (ev->kind == EV_FOUND) {
+            if (ev->kind == EV_FOUND) {
                 Str why;
                 if (!restore_trust_ok(c, c->scratch, ev->path, &why)) {
                     say(c, c->err, why);
@@ -4709,9 +4947,12 @@ static i32 cmd_restore(Ctx *c, iz argc, Str *argv)
             arr[k++] = n->c;
         }
     }
-    for (iz k = 0; k < list.n; k++) {
-        Str ds = arr[k].has_date ? fmt_date(a, arr[k].date) : S("None");
-        arr[k].key = concat(a, clone(a, arr[k].loc), ds);
+    if (equals(sort, S("path"))) {
+        for (iz k = 0; k < list.n; k++) {
+            Arena t = c->scratch;
+            Str ds  = arr[k].has_date ? fmt_date(&t, arr[k].date) : S("None");
+            arr[k].key = concat(a, clone(a, arr[k].loc), ds);
+        }
     }
     if (!equals(sort, S("none"))) {   // --sort none keeps the scan order
         sortcands(arr, new(a, list.n, ResCand), list.n, sort);
@@ -4721,7 +4962,8 @@ static i32 cmd_restore(Ctx *c, iz argc, Str *argv)
         printpad(c->out, k, 4);
         print(c->out, S(" "));
         if (arr[k].has_date) {
-            print(c->out, fmt_date(a, arr[k].date));
+            Arena t = c->scratch;
+            print(c->out, fmt_date(&t, arr[k].date));
         } else {
             print(c->out, S("None"));
         }
@@ -4787,10 +5029,25 @@ static i32 cmd_restore(Ctx *c, iz argc, Str *argv)
             }
         }
         Str reason;
-        if (!move_path(c, a, c->scratch, cd->backup, cd->loc, &reason)) {
+        Stat bs = {};   // a read-only directory moves as in trash-put
+        Str backup = backuppath(a, cd->tdn, basename(cd->infopath));
+        os_stat(c->os, c->scratch, backup, 0, &bs);
+        b32 existed = lexists(c->os, c->scratch, cd->loc);
+        i32 mv = trash_rename(c, c->scratch, backup, cd->loc, &bs)
+               ? MV_DONE
+               : move_path(c, a, c->scratch, backup, cd->loc, &reason);
+        if (mv == MV_FAILED) {
+            if (!existed && lexists(c->os, c->scratch, cd->loc)) {
+                remove_path(c, c->scratch, cd->loc);   // a partial copy
+            }
             say(c, c->err, reason);
             anyfail = 1;
             continue;
+        }
+        if (mv == MV_COPIED) {
+            // Restored in full; the rest of the backup is now an orphan.
+            say(c, c->err, reason);
+            anyfail = 1;
         }
         remove_path(c, c->scratch, cd->infopath);
     }
@@ -4831,11 +5088,8 @@ static void empty_one_dir(Ctx *c, Arena *, Arena scratch, Str td,
     Arena t    = scratch;
     Str infodir  = join(&t, td, S("info"));
     i32 state;
-    DirEnt *ents = listexisting(c, &t, infodir, &state);
-    if (state == 1) {
-        return;
-    }
-    if (state < 0) {
+    DirEnt *ents = listexisting(c, &t, infodir, &state);   // missing: none,
+    if (state < 0) {                                       // all orphans
         die(c, 1, errtext(&t, os, -state, infodir));
     }
     for (DirEnt *e = ents; e; e = e->next) {
@@ -4865,7 +5119,7 @@ static void empty_one_dir(Ctx *c, Arena *, Arena scratch, Str td,
             if (!ti.has_date) {
                 continue;   // missing or invalid date: kept (spec 8.3)
             }
-            if (!(datetime_key(ti.date) < cutoff)) {
+            if (!(datetime_key(ti.date)*1000000 < cutoff)) {
                 continue;   // strictly older only (spec 8.3)
             }
         }
@@ -4878,12 +5132,13 @@ static void empty_one_dir(Ctx *c, Arena *, Arena scratch, Str td,
     DirEnt *fents = os_listdir(os, &tf, filesdir, &fok);
     if (fok && fents) {
         for (DirEnt *e = fents; e; e = e->next) {
-            Str info = join(&tf, infodir,
-                            concat(&tf, e->name, S(".trashinfo")));
-            if (lexists(os, tf, info)) {
+            Arena te = tf;
+            Str info = join(&te, infodir,
+                            concat(&te, e->name, S(".trashinfo")));
+            if (lexists(os, te, info)) {
                 continue;
             }
-            empty_remove(c, &tf, join(&tf, filesdir, e->name), verbose, dry);
+            empty_remove(c, &te, join(&te, filesdir, e->name), verbose, dry);
         }
     }
 }
@@ -4984,19 +5239,24 @@ static i32 cmd_empty(Ctx *c, iz argc, Str *argv)
         i64 limit = maxof(i64)/86400;
         b32 toobig = days > limit || days < -limit;
         if (!toobig) {
-            cutoff = datetime_key(now) - days * 86400;
-            toobig = cutoff < -62135596800LL || cutoff > 253402300799LL;
+            toobig = __builtin_sub_overflow(datetime_key(now), days * 86400,
+                                            &cutoff)
+                  || cutoff < -62135596800LL || cutoff > 253402300799LL;
         }
         if (toobig) {
             Str m =  S("argument days: value out of range: ");
             m = concat(a, m, pyrepr(a, daysarg));
             ap_fail(c, &pr, m);
         }
+        // In microseconds: now's fraction counts, as in Python's
+        // deletion_date < now - timedelta(days), so a file trashed earlier
+        // in the current second is older than "0 days".
+        cutoff = cutoff*1000000 + now.usec;
     }
 
     Scan s = {};
     iz ntd = optcount(&p, EMPTY_TRASHDIR);
-    if (ntd) {
+    if (ntd && !all_users) {   // --all-users ignores --trash-dir, as in list
         EvList ev = {};
         ev.tail   = &ev.head;
         for (iz k = 0; k < ntd; k++) {
@@ -5132,7 +5392,9 @@ static i32 cmd_rm(Ctx *c, iz argc, Str *argv)
             Str target = pattern.len && pattern.data[0] == '/'
                        ? loc
                        : basename(loc);
-            if (!fnmatch_(te, pattern, target)) {
+            // Not even an entry whose Path= ends in a slash: its basename
+            // is empty too.
+            if (!pattern.len || !fnmatch_(te, pattern, target)) {
                 continue;
             }
             // The backup copy first, then the info file; a failure is
@@ -5166,6 +5428,8 @@ typedef struct {
 [[noreturn]] static void dispatch(Ctx *c, iz argc, Str *argv)
 {
     Arena *a = c->perm;
+    c->err->linebuf = 1;   // Python's buffering: diagnostics appear at once
+    c->out->linebuf = os_isatty(c->os, 1);
     Persona personas[] = {
         {S("trash"),         cmd_put},
         {S("trash-put"),     cmd_put},
@@ -5297,13 +5561,8 @@ static Str os_getenv(Os *, Str name)
     return v ? import((u8 *)v) : (Str){};
 }
 
-static b32 os_stat(Os *, Arena scratch, Str path, b32 follow, Stat *out)
+static Stat tostat(struct stat st)
 {
-    struct stat st;
-    char *z = cstr(&scratch, path);
-    if ((follow ? stat : lstat)(z, &st)) {
-        return 0;
-    }
     i32 kind = KIND_NONE;
     if      (S_ISREG(st.st_mode))  { kind = KIND_FILE; }
     else if (S_ISDIR(st.st_mode))  { kind = KIND_DIR; }
@@ -5312,14 +5571,90 @@ static b32 os_stat(Os *, Arena scratch, Str path, b32 follow, Stat *out)
     else if (S_ISSOCK(st.st_mode)) { kind = KIND_SOCK; }
     else if (S_ISBLK(st.st_mode))  { kind = KIND_BLK; }
     else if (S_ISCHR(st.st_mode))  { kind = KIND_CHR; }
-    *out = (Stat){
+    return (Stat){
         .dev  = (i64)st.st_dev,
         .ino  = (i64)st.st_ino,
         .kind = kind,
         .mode = (u32)(st.st_mode & 07777u),
         .size = (i64)st.st_size,
+        .atime = (i64)st.st_atim.tv_sec*1000000000 + st.st_atim.tv_nsec,
+        .mtime = (i64)st.st_mtim.tv_sec*1000000000 + st.st_mtim.tv_nsec,
     };
+}
+
+static b32 os_stat(Os *, Arena scratch, Str path, b32 follow, Stat *out)
+{
+    struct stat st;
+    char *z = cstr(&scratch, path);
+    if ((follow ? stat : lstat)(z, &st)) {
+        return 0;
+    }
+    *out = tostat(st);
     return 1;
+}
+
+static i32 atfd(i32 dirfd)
+{
+    return dirfd == OS_CWD ? AT_FDCWD : dirfd;
+}
+
+static i32 os_opendirat(Os *, i32 dirfd, Arena scratch, Str name)
+{
+    i32 flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    for (;;) {
+        i32 fd = openat(atfd(dirfd), cstr(&scratch, name), flags);
+        if (fd >= 0 || errno != EINTR) {
+            return fd;
+        }
+    }
+}
+
+static b32 os_fstat(Os *, i32 fd, Stat *out)
+{
+    struct stat st;
+    if (fstat(fd, &st)) {
+        return 0;
+    }
+    *out = tostat(st);
+    return 1;
+}
+
+static b32 os_lstatat(Os *, i32 dirfd, Arena scratch, Str name, Stat *out)
+{
+    struct stat st;
+    if (fstatat(atfd(dirfd), cstr(&scratch, name), &st,
+                AT_SYMLINK_NOFOLLOW)) {
+        return 0;
+    }
+    *out = tostat(st);
+    return 1;
+}
+
+static b32 os_unlinkat(Os *, i32 dirfd, Arena scratch, Str name, b32 isdir)
+{
+    return !unlinkat(atfd(dirfd), cstr(&scratch, name),
+                     isdir ? AT_REMOVEDIR : 0);
+}
+
+static b32 os_fchmod(Os *, i32 fd, u32 mode)
+{
+    return !fchmod(fd, mode);
+}
+
+static b32 os_utimens(Os *, Arena scratch, Str path, Stat *st)
+{
+    struct timespec ts[2] = {
+        {.tv_sec = st->atime / 1000000000, .tv_nsec = st->atime % 1000000000},
+        {.tv_sec = st->mtime / 1000000000, .tv_nsec = st->mtime % 1000000000},
+    };
+    for (i32 i = 0; i < 2; i++) {
+        if (ts[i].tv_nsec < 0) {   // floor division for pre-1970 times
+            ts[i].tv_sec  -= 1;
+            ts[i].tv_nsec += 1000000000;
+        }
+    }
+    return !utimensat(AT_FDCWD, cstr(&scratch, path), ts,
+                      AT_SYMLINK_NOFOLLOW);
 }
 
 static b32 os_readlink(Os *, Arena *a, Str path, Str *out)
@@ -5392,6 +5727,7 @@ static void os_now(Os *, DateTime *out)
         .hour  = tm.tm_hour,
         .min   = tm.tm_min,
         .sec   = tm.tm_sec,
+        .usec  = (i32)(ts.tv_nsec / 1000),
     };
 }
 
@@ -5411,6 +5747,8 @@ static User *os_users(Os *, Arena *a)
     return head;
 }
 
+static DirEnt *readentries(Arena *a, DIR *d, b32 *ok);
+
 static DirEnt *os_listdir(Os *, Arena *a, Str path, b32 *ok)
 {
     *ok = 0;
@@ -5418,6 +5756,27 @@ static DirEnt *os_listdir(Os *, Arena *a, Str path, b32 *ok)
     if (!d) {
         return 0;
     }
+    return readentries(a, d, ok);
+}
+
+static DirEnt *os_listdirfd(Os *, Arena *a, i32 fd, b32 *ok)
+{
+    *ok = 0;
+    i32 dup = fcntl(fd, F_DUPFD_CLOEXEC, 0);   // closedir closes its fd
+    if (dup < 0) {
+        return 0;
+    }
+    DIR *d = fdopendir(dup);
+    if (!d) {
+        close(dup);
+        return 0;
+    }
+    rewinddir(d);   // the duplicate shares the offset
+    return readentries(a, d, ok);
+}
+
+static DirEnt *readentries(Arena *a, DIR *d, b32 *ok)
+{
     DirEnt *head = 0;
     DirEnt **tail = &head;
     for (struct dirent *de; (de = readdir(d));) {
@@ -5502,9 +5861,19 @@ static i32 cmd_rm(Ctx *c, iz argc, Str *argv);
 
 int main(int argc, char **av)
 {
-    enum { CAP = 1 << 28 };
-    byte *mem = mmap(0, CAP, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    // Address space only: pages are committed as the arenas touch them, so
+    // a large reservation costs nothing and lets huge trash cans fit.  A
+    // smaller one is the fallback where address space is scarce.
+    iz    cap = (iz)1 << 32;
+    byte *mem = MAP_FAILED;
+    while (cap >= (iz)1 << 28) {
+        mem = mmap(0, (uz)cap, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (mem != MAP_FAILED) {
+            break;
+        }
+        cap >>= 2;
+    }
     if (mem == MAP_FAILED) {
         u8 msg[] = "trash: out of memory\n";
         if (write(2, msg, countof(msg) - 1)) {}
@@ -5518,8 +5887,8 @@ int main(int argc, char **av)
         os.rng = 1;
     }
 
-    Arena perm    = {&os, mem, mem + CAP/4*3};
-    Arena scratch = {&os, perm.end, mem + CAP};
+    Arena perm    = {&os, mem, mem + cap/4*3};
+    Arena scratch = {&os, perm.end, mem + cap};
 
     Ctx c = {};
     c.os      = &os;
@@ -5559,12 +5928,15 @@ struct VNode {
     Str    data;    // KIND_FILE
     Str    linkto;  // KIND_LINK
     i64    ino;
+    i64    atime;   // nanoseconds; set only by os_utimens and fixtures
+    i64    mtime;
 };
 
 typedef struct {
     VNode *n;    // 0 when closed; fds 0-2 live in the console, not here
     iz    off;
     b32   w;
+    i64   dev;   // directories opened by os_opendirat: their st_dev
 } VFd;
 
 typedef struct {
@@ -5582,6 +5954,7 @@ typedef struct {
     i32       uid;     // the current user
     DateTime  now;     // the virtual clock
     b32       istty[3];
+    b32       outfull; // writes to fd 1 fail with ENOSPC, like /dev/full
     iz        termcols;  // the terminal's width on stdout (0: unknown)
     Str       stdinbuf;
     iz        stdinpos;
@@ -5978,6 +6351,10 @@ static b32 vparentwritable(VNode *p)
 static b32 os_write(Os *os, i32 fd, u8 *buf, iz len)
 {
     (void)os;
+    if (fd == 1 && v->outfull) {
+        v->errnum = ENOSPC;
+        return 0;
+    }
     if (fd == 1 || fd == 2) {
         Str *acc = fd == 1 ? &v->out : &v->err;
         *acc = concat(&v->fs, *acc, (Str){buf, len});
@@ -6110,7 +6487,8 @@ static b32 os_stat(Os *os, Arena scratch, Str path, b32 follow, Stat *out)
         return 0;
     }
     *out = (Stat){.dev = vdevof(rpath), .ino = n->ino, .kind = n->kind,
-                  .mode = n->mode, .size = n->data.len};
+                  .mode = n->mode, .size = n->data.len,
+                  .atime = n->atime, .mtime = n->mtime};
     return 1;
 }
 
@@ -6231,6 +6609,12 @@ static b32 os_rename(Os *os, Arena scratch, Str from, Str to)
     if (vdevof(vabs(from)) != vdevof(vabs(to))) {
         v->errnum = EXDEV;
         return 0;
+    }
+    for (VNode *up = tp; up; up = up->parent) {
+        if (up == n) {
+            v->errnum = EINVAL;   // a directory into its own subtree
+            return 0;
+        }
     }
     // Kernel rename semantics for an existing destination: a file replaces
     // a file, a directory replaces an empty directory, all else fails.
@@ -6374,6 +6758,188 @@ static DirEnt *os_listdir(Os *os, Arena *a, Str path, b32 *ok)
     return head;
 }
 
+// The directory and final component an *at call names: dirfd OS_CWD
+// resolves name as a path, any other dirfd must be an open directory that
+// the user may search, holding name directly.
+static b32 vat(i32 dirfd, Str name, VNode **parent, Str *base, i64 *dev)
+{
+    if (dirfd == OS_CWD) {
+        VNode *n;
+        Str rpath;
+        *dev = vwalk(name, 0, &n, &rpath) ? vdevof(rpath) : 1;   // as os_stat
+        return vparentof(name, parent, base);
+    }
+    if (dirfd < 3 || dirfd >= 24 || !v->fd[dirfd].n) {
+        v->errnum = EBADF;
+        return 0;
+    }
+    *parent = v->fd[dirfd].n;
+    *base   = name;
+    *dev    = v->fd[dirfd].dev;
+    if ((*parent)->kind != KIND_DIR) {
+        v->errnum = ENOTDIR;
+        return 0;
+    }
+    if (!vcan(*parent, ACCESS_X)) {
+        v->errnum = EACCES;
+        return 0;
+    }
+    return 1;
+}
+
+static i32 os_opendirat(Os *os, i32 dirfd, Arena scratch, Str name)
+{
+    (void)os;
+    (void)scratch;
+    VNode *p;
+    Str base;
+    i64 dev;
+    if (!vat(dirfd, name, &p, &base, &dev)) {
+        return -1;
+    }
+    VNode *n = vfindin(p, base);
+    if (!n) {
+        v->errnum = ENOENT;
+        return -1;
+    }
+    if (n->kind == KIND_LINK) {
+        v->errnum = ELOOP;
+        return -1;
+    }
+    if (n->kind != KIND_DIR) {
+        v->errnum = ENOTDIR;
+        return -1;
+    }
+    if (!vcan(n, ACCESS_R)) {
+        v->errnum = EACCES;
+        return -1;
+    }
+    i32 fd = vallocfd(n, 0);
+    if (fd >= 0) {
+        v->fd[fd].dev = dev;
+    }
+    return fd;
+}
+
+static b32 os_fstat(Os *os, i32 fd, Stat *out)
+{
+    (void)os;
+    if (fd < 3 || fd >= 24 || !v->fd[fd].n) {
+        v->errnum = EBADF;
+        return 0;
+    }
+    VNode *n = v->fd[fd].n;
+    *out = (Stat){.dev = v->fd[fd].dev, .ino = n->ino, .kind = n->kind,
+                  .mode = n->mode, .size = n->data.len,
+                  .atime = n->atime, .mtime = n->mtime};
+    return 1;
+}
+
+static b32 os_lstatat(Os *os, i32 dirfd, Arena scratch, Str name, Stat *out)
+{
+    (void)os;
+    (void)scratch;
+    VNode *p;
+    Str base;
+    i64 dev;
+    if (!vat(dirfd, name, &p, &base, &dev)) {
+        return 0;
+    }
+    VNode *n = vfindin(p, base);
+    if (!n) {
+        v->errnum = ENOENT;
+        return 0;
+    }
+    *out = (Stat){.dev = dev, .ino = n->ino, .kind = n->kind,
+                  .mode = n->mode, .size = n->data.len,
+                  .atime = n->atime, .mtime = n->mtime};
+    return 1;
+}
+
+static b32 os_unlinkat(Os *os, i32 dirfd, Arena scratch, Str name, b32 isdir)
+{
+    (void)os;
+    (void)scratch;
+    VNode *p;
+    Str base;
+    i64 dev;
+    if (!vat(dirfd, name, &p, &base, &dev) || !vparentwritable(p)) {
+        return 0;
+    }
+    VNode *n = vfindin(p, base);
+    if (!n) {
+        v->errnum = ENOENT;
+        return 0;
+    }
+    if (isdir && n->kind != KIND_DIR) {
+        v->errnum = ENOTDIR;
+        return 0;
+    }
+    if (!isdir && n->kind == KIND_DIR) {
+        v->errnum = EISDIR;
+        return 0;
+    }
+    if (isdir && n->kids) {
+        v->errnum = ENOTEMPTY;
+        return 0;
+    }
+    vdetach(p, n);
+    return 1;
+}
+
+static b32 os_fchmod(Os *os, i32 fd, u32 mode)
+{
+    (void)os;
+    if (fd < 3 || fd >= 24 || !v->fd[fd].n) {
+        v->errnum = EBADF;
+        return 0;
+    }
+    VNode *n = v->fd[fd].n;
+    if (v->uid && n->uid != v->uid) {
+        v->errnum = EPERM;
+        return 0;
+    }
+    n->mode = mode;
+    return 1;
+}
+
+static b32 os_utimens(Os *os, Arena scratch, Str path, Stat *st)
+{
+    (void)os;
+    (void)scratch;
+    VNode *n;
+    if (!vwalk(path, 0, &n, 0)) {
+        return 0;
+    }
+    if (v->uid && n->uid != v->uid) {
+        v->errnum = EPERM;
+        return 0;
+    }
+    n->atime = st->atime;
+    n->mtime = st->mtime;
+    return 1;
+}
+
+static DirEnt *os_listdirfd(Os *os, Arena *a, i32 fd, b32 *ok)
+{
+    (void)os;
+    *ok = 0;
+    if (fd < 3 || fd >= 24 || !v->fd[fd].n) {
+        v->errnum = EBADF;
+        return 0;
+    }
+    DirEnt *head = 0;
+    DirEnt **tail = &head;
+    for (VNode *k = v->fd[fd].n->kids; k; k = k->next) {
+        DirEnt *e = new(a, 1, DirEnt);
+        e->name = clone(a, k->name);
+        *tail   = e;
+        tail    = &e->next;
+    }
+    *ok = 1;
+    return head;
+}
+
 static i32 os_errno(Os *os)
 {
     (void)os;
@@ -6402,6 +6968,7 @@ static Str os_strerror(Os *os, i32 err)
     case EINVAL:       return S("Invalid argument");
     case EBADF:        return S("Bad file descriptor");
     case ENFILE:       return S("Too many open files in system");
+    case ENOSPC:       return S("No space left on device");
     default:           return S("Unknown error");
     }
 }
@@ -6844,7 +7411,7 @@ static Arena scratchspace;
 static void newsandbox(void)
 {
     v->uid    = VUID;
-    v->now    = (DateTime){2026, 6, 1, 12, 0, 0};
+    v->now    = (DateTime){2026, 6, 1, 12, 0, 0, 0};
     v->cwd    = S("/work");
     v->mounts = S("/dev/vda / ext4 0 0\n");
     v->root   = vnewnode(KIND_DIR, 0755, S(""));
@@ -7046,6 +7613,27 @@ static void newsandbox(void)
     X(mounts_octal_escapes) \
     X(rename_fixup_restores_mode) \
     X(home_fallback_candidate) \
+    X(put_directory_holding_its_trash_dir_is_refused) \
+    X(empty_and_restore_read_only_directories) \
+    X(empty_removes_orphans_without_info_dir) \
+    X(empty_all_users_ignores_trash_dir) \
+    X(put_by_root_directly_under_root) \
+    X(realpath_of_root_is_root) \
+    X(volumes_follow_psutil_physical_types) \
+    X(empty_days_cutoff_overflow_is_out_of_range) \
+    X(rmtree_does_not_follow_symlinked_children) \
+    X(empty_zero_days_counts_the_clocks_fraction) \
+    X(stdout_write_error_fails_the_command) \
+    X(rm_empty_pattern_spares_trailing_slash_paths) \
+    X(list_empty_raw_output_still_quotes) \
+    X(restore_skips_bad_parent_dirs_silently) \
+    X(put_copy_fallback_keeps_mode_and_times) \
+    X(put_copy_fallback_keeps_copy_when_original_stays) \
+    X(errors_quote_paths_like_python_repr) \
+    X(put_relative_trash_dir_parent_is_empty) \
+    X(put_creates_files_before_info) \
+    X(empty_home_still_names_a_home_trash) \
+    X(symlink_to_mount_point_is_not_a_volume) \
     X(rm_removes_nested_directory_completely) \
     X(empty_removes_nested_directory_completely) \
     X(put_through_symlink_with_deep_target) \
@@ -9117,10 +9705,13 @@ static void test_unremovable_file_is_reported_and_skipped(void)
     winfo("/trash", "p", "/work/p", (char *)0, (Str){});
     winfo("/trash", "q", "/work/q", (char *)0, (Str){});
     make_trashed("/trash", "q", "/work/q", (char *)0);
-    // A stuck directory standing in for the backup copy of p.
+    // A stuck directory standing in for the backup copy of p: read-only
+    // and another user's, so it cannot be opened up either.
+    v->uid = VUID + 1;
     vmkdir("/trash/files/p");
     vwrite("/trash/files/p/child", "x");
-    vchmod("/trash/files/p", 0500);
+    vchmod("/trash/files/p", 0555);
+    v->uid = VUID;
     Res r = tempty("-f", "--trash-dir", "/trash");
     CK_EQ(r.exit, 0);
     CK_HAS(r.err, "trash-empty: cannot remove /trash/files/p");
@@ -10926,6 +11517,298 @@ static void test_home_fallback_candidate(void)
     CK_EQ(r.exit, 0);
     CK_S(r.err, S("trash-put: 'gvf' trashed in /xdg/Trash\n"));
     ck_present("/xdg/Trash/files/gvf");
+}
+
+static void test_put_directory_holding_its_trash_dir_is_refused(void)
+{
+    // rename(2) fails with EINVAL; like shutil.move, the copy fallback must
+    // not copy the directory into its own subtree.
+    vwrite("/work/d/data", "x");
+    vmkdir("/work/d/T");
+    Res r = tput("--trash-dir", "/work/d/T", "/work/d");
+    CK_EQ(r.exit, 74);
+    CK_HAS(r.err, "Cannot move a directory '/work/d' into itself "
+                  "'/work/d/T/files/d'.");
+    ck_contents("/work/d/data", "x");
+    ck_gone("/work/d/T/files/d");
+    ck_gone("/work/d/T/info/d.trashinfo");
+}
+
+static void test_empty_and_restore_read_only_directories(void)
+{
+    // spec 5.6: trash-put accepts read-only directories, so emptying and
+    // restoring must cope with them too.
+    vwrite("/work/ro1/sub/f", "1");
+    vchmod("/work/ro1/sub", 0500);
+    vchmod("/work/ro1", 0500);
+    vwrite("/work/ro2/f", "2");
+    vchmod("/work/ro2", 0555);
+    CK_EQ(tput("ro1", "ro2").exit, 0);
+
+    setstdin("0\n");
+    Res r = trestore("/work/ro2");
+    CK_EQ(r.exit, 0);
+    ck_contents("/work/ro2/f", "2");
+    ck_mode("/work/ro2", 0555);
+    ck_gone("/xdg/Trash/files/ro2");
+    ck_gone("/xdg/Trash/info/ro2.trashinfo");
+
+    r = tempty("-f");
+    CK_EQ(r.exit, 0);
+    CK_S(r.err, S(""));
+    ck_list("/xdg/Trash/files", (char *)0);
+    ck_list("/xdg/Trash/info", (char *)0);
+}
+
+static void test_empty_removes_orphans_without_info_dir(void)
+{
+    vwrite("/trash/files/orphan", "x");
+    vwrite("/trash/files/odir/x", "y");
+    Res r = tempty("-f", "--trash-dir", "/trash");
+    CK_EQ(r.exit, 0);
+    ck_list("/trash/files", (char *)0);
+}
+
+static void test_empty_all_users_ignores_trash_dir(void)
+{
+    // trash-empty(1): with --all-users, --trash-dir is ignored.
+    mktrash("/trash");
+    make_trashed("/trash", "x", "/work/x", (char *)0);
+    Res r = tempty("-f", "--all-users", "--trash-dir", "/trash");
+    CK_EQ(r.exit, 0);
+    ck_present("/trash/files/x");
+    ck_present("/trash/info/x.trashinfo");
+}
+
+static void test_put_by_root_directly_under_root(void)
+{
+    v->uid = 0;
+    vwrite("/foo", "x");
+    Res r = tput("/foo");
+    CK_EQ(r.exit, 0);
+    CK_S(r.err, S(""));
+    ck_gone("/foo");
+    ck_contents("/xdg/Trash/files/foo", "x");
+}
+
+static void test_realpath_of_root_is_root(void)
+{
+    Os os  = {};
+    Ctx c  = {};
+    c.os   = &os;
+    Arena perm    = *gperm;
+    Arena scratch = *gscratch;
+    CK_S(realpath_(&c, &perm, scratch, S("/")), S("/"));
+    CK_S(realpath_(&c, &perm, scratch, S("//")), S("/"));
+    CK_S(realpath_(&c, &perm, scratch, S("/work/..")), S("/"));
+    CK_S(realpath_(&c, &perm, scratch, S("/work/")), S("/work"));
+}
+
+static void test_volumes_follow_psutil_physical_types(void)
+{
+    // Physical types come from /proc/filesystems (nodev ones excluded, but
+    // zfs kept); of FUSE only upstream's list counts.
+    envdel("TRASH_VOLUMES");
+    vwrite("/proc/filesystems",
+           "nodev\tsysfs\nnodev\ttmpfs\n\text4\nnodev\tzfs\n"
+           "\tfuseblk\nnodev\tfuse\nnodev\tfusectl\n");
+    vwriter("/proc/self/mounts", S(
+        "/dev/vda / ext4 rw 0 0\n"
+        "sysfs /sys sysfs rw 0 0\n"
+        "tank/home /tank ext4x rw 0 0\n"
+        "tank/data /data zfs rw 0 0\n"
+        "none /nodevext4 ext4 rw 0 0\n"
+        "/dev/sdb1 /win fuseblk rw 0 0\n"
+        "host: /ssh fuse.sshfs rw 0 0\n"
+        "gvfsd-fuse /run/gvfs fuse.gvfsd-fuse rw 0 0\n"
+        "fusectl /sys/fs/fuse/connections fusectl rw 0 0\n"
+        "m /merged fuse.mergerfs rw 0 0\n"
+        "tmpfs /tmp tmpfs rw 0 0\n"
+        "tmpfs /run tmpfs rw 0 0\n"), 0444);
+    Res r = tlist("--volumes");
+    CK_EQ(r.exit, 0);
+    CK_S(r.out, S("/\n/data\n/nodevext4\n/win\n/merged\n/tmp\n"));
+}
+
+static void test_empty_days_cutoff_overflow_is_out_of_range(void)
+{
+    Res r = tempty("-f", "--", "-106751991167300");
+    CK(r.exit != 0);
+    CK_HAS(r.err, "argument days: value out of range: '-106751991167300'");
+}
+
+static void test_rmtree_does_not_follow_symlinked_children(void)
+{
+    // The fd-based walk removes a symlink, never what it points at.
+    mktrash("/trash");
+    winfo("/trash", "d", "/work/d", (char *)0, (Str){});
+    vwrite("/victim/keep", "x");
+    vmkdir("/trash/files/d");
+    vsymlink("/victim", "/trash/files/d/sub");
+    Res r = tempty("-f", "--trash-dir", "/trash");
+    CK_EQ(r.exit, 0);
+    ck_gone("/trash/files/d");
+    ck_contents("/victim/keep", "x");
+}
+
+static void test_empty_zero_days_counts_the_clocks_fraction(void)
+{
+    // Python compares with datetime.now(), microseconds included: a file
+    // trashed earlier in the current second is older than 0 days.
+    v->now.usec = 500000;
+    mktrash("/trash");
+    make_trashed("/trash", "now", "/work/now", "2026-06-01T12:00:00");
+    make_trashed("/trash", "later", "/work/later", "2026-06-01T12:00:01");
+    Res r = tempty("-f", "--trash-dir", "/trash", "0");
+    CK_EQ(r.exit, 0);
+    ck_gone("/trash/info/now.trashinfo");
+    ck_present("/trash/info/later.trashinfo");
+}
+
+static void test_stdout_write_error_fails_the_command(void)
+{
+    mktrash("/xdg/Trash");
+    make_trashed("/xdg/Trash", "x", "/work/x", (char *)0);
+    v->outfull = 1;
+    Res r = tlist();
+    CK_EQ(r.exit, 1);
+    CK_S(r.err, S("trash-list: [Errno 28] No space left on device\n"));
+}
+
+static void test_rm_empty_pattern_spares_trailing_slash_paths(void)
+{
+    mktrash("/xdg/Trash");
+    make_trashed("/xdg/Trash", "dir", "/x/dir/", (char *)0);
+    Res r = trm("");
+    CK_EQ(r.exit, 0);
+    ck_present("/xdg/Trash/info/dir.trashinfo");
+    ck_present("/xdg/Trash/files/dir");
+}
+
+static void test_list_empty_raw_output_still_quotes(void)
+{
+    mktrash("/xdg/Trash");
+    make_trashed("/xdg/Trash", "s", "/work/a b", (char *)0);
+    v->istty[1] = 1;
+    envset("TRASH_RAW_OUTPUT", "");
+    Res r = tlist();
+    CK_EQ(r.exit, 0);
+    CK_HAS(r.out, "'/work/a b'");
+}
+
+static void test_restore_skips_bad_parent_dirs_silently(void)
+{
+    // Upstream's restore drops a .Trash/$uid with a non-sticky parent
+    // without a word; only trash-list reports it.
+    vmkdir("/vol/.Trash");
+    char *t = volume_trash(1, VUID);
+    make_trashed(t, "f", "f", "2001-01-01T00:00:00");
+    setcwd("/");
+    setstdin("");
+    Res r = trestore();
+    CK_EQ(r.exit, 0);
+    CK_S(r.err, S(""));
+    CK_HAS(r.out, "No files trashed");
+}
+
+static VNode *vnode(char *path)
+{
+    VNode *n = 0;
+    CK(vwalk(import((u8 *)path), 0, &n, 0));
+    return n;
+}
+
+static void test_put_copy_fallback_keeps_mode_and_times(void)
+{
+    // copy2/copytree: modes (set-id bits too) and times survive EXDEV.
+    addmount("/vol", 2);
+    vwrite("/vol/d/f", "data");
+    vchmod("/vol/d/f", 04750);
+    vchmod("/vol/d", 0750);
+    vsymlink("nowhere", "/vol/d/ln");
+    vnode("/vol/d/f")->mtime  = 1000000000123;
+    vnode("/vol/d")->mtime    = 2000000000456;
+    vnode("/vol/d/ln")->mtime = 3000000000789;
+    CK_EQ(tput("--force-volume", "/", "/vol/d").exit, 0);
+    ck_gone("/vol/d");
+    ck_mode("/xdg/Trash/files/d/f", 04750);
+    ck_mode("/xdg/Trash/files/d", 0750);
+    CK_EQ(vnode("/xdg/Trash/files/d/f")->mtime, 1000000000123);
+    CK_EQ(vnode("/xdg/Trash/files/d")->mtime, 2000000000456);
+    CK_EQ(vnode("/xdg/Trash/files/d/ln")->mtime, 3000000000789);
+}
+
+static void test_put_copy_fallback_keeps_copy_when_original_stays(void)
+{
+    // Once the copy is complete and removing the original has begun, the
+    // copy is the only complete one: it stays, and the failure is told.
+    addmount("/vol", 2);
+    vwrite("/vol/d/a", "1");
+    v->uid = VUID + 1;   // another user's read-only subtree: unremovable
+    vwrite("/vol/d/stuck/b", "2");
+    vchmod("/vol/d/stuck", 0555);
+    v->uid = VUID;
+    Res r = tput("--force-volume", "/", "/vol/d");
+    CK_EQ(r.exit, 74);
+    CK_HAS(r.err, "trash-put: '/vol/d' was copied to /xdg/Trash/files/d but "
+                  "could not be removed fully: [Errno 13] Permission denied");
+    ck_contents("/xdg/Trash/files/d/a", "1");
+    ck_contents("/xdg/Trash/files/d/stuck/b", "2");
+    ck_present("/xdg/Trash/info/d.trashinfo");
+    ck_contents("/vol/d/stuck/b", "2");
+}
+
+static void test_errors_quote_paths_like_python_repr(void)
+{
+    vmkdir("/ro");
+    vchmod("/ro", 0555);
+    vwrite("/work/f", "x");
+    Res r = tput("--trash-dir", "/ro/it's", "f");
+    CK_EQ(r.exit, 74);
+    CK_HAS(r.err, "Permission denied: \"/ro/it's\"");
+}
+
+static void test_put_relative_trash_dir_parent_is_empty(void)
+{
+    // os.path.dirname("T") is "", not ".".
+    vmkdir("/work/T");
+    vmkdir("/elsewhere");
+    vsymlink("/elsewhere", "/work/T/info");
+    vwrite("/work/f", "x");
+    Res r = tput("--trash-dir", "T", "f");
+    CK_EQ(r.exit, 74);
+    CK_HAS(r.err, "trash-dir: T, parent: \n");
+}
+
+static void test_put_creates_files_before_info(void)
+{
+    vmkdir("/work/T");
+    vchmod("/work/T", 0555);
+    vwrite("/work/f", "x");
+    Res r = tput("--trash-dir", "/work/T", "f");
+    CK_EQ(r.exit, 74);
+    CK_HAS(r.err, "Permission denied: '/work/T/files'");
+}
+
+static void test_empty_home_still_names_a_home_trash(void)
+{
+    envdel("XDG_DATA_HOME");
+    envset("HOME", "");
+    Res r = tlist("--trash-dirs");
+    CK_EQ(r.exit, 0);
+    CK_STARTS(r.out, "/.local/share/Trash\n");
+}
+
+static void test_symlink_to_mount_point_is_not_a_volume(void)
+{
+    // os.path.ismount: a symlink is never a mount point, even when it
+    // points at one.
+    addmount("/mnt/m", 2);
+    vmkdir("/mnt/m/T");
+    vsymlink("/mnt/m", "/lnk");
+    vwrite("/work/f", "x");
+    Res r = tput("-vv", "--trash-dir", "/lnk/T", "f");
+    CK_HAS(r.err, "trying trash dir: /lnk/T from volume: /\n");
 }
 
 // -- the runner ------------------------------------------------------------------------

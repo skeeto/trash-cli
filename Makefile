@@ -1,5 +1,5 @@
 CC      = cc
-CFLAGS  = -O -Wall -Wextra -Wconversion
+CFLAGS  = -std=gnu2x -O -Wall -Wextra -Wconversion
 LDFLAGS = -s
 LDLIBS  =
 PREFIX  = $$HOME/.local

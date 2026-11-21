@@ -9,7 +9,8 @@ against a virtual file system.
 
 ## Install
 
-Requires `cc` and `make`. By default installs to `~/.local`:
+Requires `make` and a C23 compiler such as GCC 13 or later, or Clang 18
+or later. By default installs to `~/.local`:
 
     $ make install
 
@@ -27,7 +28,9 @@ If the install was system-wide:
 
 ## Testing
 
-The tests do create no files and does not touch the file system.
+The tests create no files and do not touch the file system: they run the
+commands against a virtual operating system, so the Linux platform layer at
+the bottom of `trash.c` is exercised only by real use.
 
     $ make check
 
@@ -51,8 +54,9 @@ The tests do create no files and does not touch the file system.
    crashed with `IndexError` on a non-empty trash).
 7. **Non-UTF-8 or otherwise unparsable trashinfo files are warned about and
    skipped, exit 0**, in `trash-list` and `trash-rm` (upstream crashed with
-   `UnicodeDecodeError`, exit 1); `trash-restore` and `trash-empty` behaved
-   leniently already and do the same.
+   `UnicodeDecodeError`, exit 1), and in `trash-empty` with a `days` argument,
+   which upstream also crashed on; `trash-restore`, and `trash-empty` without
+   `days` (which never reads the files), behaved leniently already.
 8. **`trash-empty`'s `days` overflow is a clean usage error**: a value whose
    cutoff would leave the representable date range (years 1..9999), e.g.
    `99999999999999999999`, gives
@@ -71,4 +75,12 @@ The tests do create no files and does not touch the file system.
     `..` entry (which needs write access to the directory itself on Linux),
     `trash-put` grants owner-write for the move and restores the original
     mode on the backup copy (spec 5.6: only removing from the parent must be
-    allowed).
+    allowed). `trash-restore` moves such a directory back the same way, and
+    `trash-empty`/`trash-rm` give the user's own read-only directories
+    owner access before removing their contents.
+13. **Repeated indexes at the `trash-restore` prompt restore once**: `2,0,2`
+    restores entries 2 and 0, in that order (upstream restored entry 2, then
+    failed the repeat with `Refusing to overwrite existing file`, exit 1).
+14. **`trash-restore` works from `/`**: with the working directory at `/`
+    every entry is under it (upstream searched for the prefix `//` and found
+    nothing).

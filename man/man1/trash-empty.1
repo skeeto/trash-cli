@@ -160,7 +160,11 @@ value that is not an integer or whose cutoff leaves the representable date
 range.
 .TP
 .B 1
-An end of file at the confirmation prompt.
+An end of file at the confirmation prompt, an
+.I info/
+directory that exists but cannot be listed, a trashinfo file that cannot be
+read while comparing dates, a failed write to standard output, or running
+out of memory.
 .SH ENVIRONMENT
 .TP
 .B XDG_DATA_HOME

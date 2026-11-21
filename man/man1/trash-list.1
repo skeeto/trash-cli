@@ -41,7 +41,7 @@ without an info file, are never listed.
 When standard output is a terminal, paths are shell\-quoted GNU\-ls\-style so
 that they cannot inject terminal escapes, unless
 .B TRASH_RAW_OUTPUT
-is set.
+is set to a non\-empty value.
 Output through a pipe is raw, with bytes that are not valid UTF\-8 rendered
 as
 \fB\\xNN\fR.
@@ -145,7 +145,7 @@ Usage error.
 .B 1
 Fatal error, for example an unreadable
 .I info/
-directory.
+directory or a failed write to standard output.
 .SH ENVIRONMENT
 .TP
 .B XDG_DATA_HOME
@@ -165,7 +165,8 @@ Colon\-separated volume list overriding the mount table; empty items are
 dropped.
 .TP
 .B TRASH_RAW_OUTPUT
-When set, never shell\-quote paths, not even on a terminal.
+When set to a non\-empty value, never shell\-quote paths, not even on a
+terminal.
 .SH FILES
 .TP
 .I $XDG_DATA_HOME/Trash

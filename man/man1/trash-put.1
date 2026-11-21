@@ -42,6 +42,12 @@ FIFOs, sockets and device nodes.
 .PP
 The entry is moved with rename(2), so its permissions, timestamps and
 ownership survive the round trip.
+When rename(2) cannot move it, as across file systems, it is copied and the
+original removed; the copy keeps permissions and timestamps but belongs to
+the user running the command.
+If the original of a copied directory cannot be removed completely, the
+complete copy stays in the trash, what is left of the original stays in
+place, and the failure is reported.
 .PP
 A request is refused when the basename of the argument is exactly
 \fB.\fR
