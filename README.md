@@ -9,14 +9,18 @@ against a virtual file system.
 
 ## Install
 
-Requires `make` and a C23 compiler such as GCC 13 or later, or Clang 18
-or later. By default installs to `~/.local`:
+Runs on Linux and FreeBSD. Requires `make` (GNU or BSD) and a C23
+compiler such as GCC 13 or later, or Clang 18 or later; on FreeBSD the
+base system's Clang suffices from 14.1 on. By default installs to
+`~/.local`:
 
     $ make install
 
 Or a system-wide installation:
 
     $ sudo make install PREFIX=/usr
+
+On FreeBSD, use `PREFIX=/usr/local` instead.
 
 ## Uninstall
 
@@ -29,10 +33,11 @@ If the install was system-wide:
 ## Testing
 
 The tests create no files and do not touch the file system: they run the
-commands against a virtual operating system, so the system calls of the
-Linux platform layer at the bottom of `trash.c` are exercised only by real
-use. Its mount table parsing is shared with the virtual OS, which serves
-it virtual `/proc` files, so the suite tests that part.
+commands against a virtual Linux, so the system calls of the platform
+layer (Linux or FreeBSD) at the bottom of `trash.c` are exercised only by
+real use. Linux's mount table parsing is shared with the virtual OS, which
+serves it virtual `/proc` files, so the suite tests that part; FreeBSD's
+mount table comes straight from `getfsstat(2)`.
 
     $ make check
 
@@ -78,7 +83,8 @@ Windows with Mingw-w64.
     read** and exits 0 (upstream died on `PermissionError`).
 12. **Trashing a read-only directory works**: when `rename(2)` fails with
     `EACCES` because moving a directory to a different parent rewrites its
-    `..` entry (which needs write access to the directory itself on Linux),
+    `..` entry (which needs write access to the directory itself on Linux
+    and FreeBSD),
     `trash-put` grants owner-write for the move and restores the original
     mode on the backup copy (spec 5.6: only removing from the parent must be
     allowed). `trash-restore` moves such a directory back the same way, and

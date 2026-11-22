@@ -3,7 +3,7 @@
 // binary that takes on the persona of the name it is invoked as; link the
 // same executable under every name:
 //
-// Release build:
+// Release build (Linux or FreeBSD):
 //   cc -std=c23 -O2 -Wall -Wextra -Wconversion -Wno-sign-conversion
 //     -o trash-put trash.c
 //   ln -sf trash-put trash trash-list trash-restore trash-empty trash-rm
@@ -129,7 +129,8 @@ struct Os {
 // scratch region.  Scratch is passed by value and dies at return.
 typedef struct Arena Arena;
 
-// Platform API — implemented by the Linux layer at the bottom of this file.
+// Platform API — implemented by the platform layer (Linux or FreeBSD) at the
+// bottom of this file.
 // A port to another system implements these; the core names no system files.
 
 // Terminate the process (the core flushes its outputs first).
@@ -5401,11 +5402,13 @@ typedef struct {
     die(c, 2, m);
 }
 
-// The Linux platform layer.
+// The platform layer.
 //
-// The release build needs Linux.  The test build (-DTEST) replaces the
-// system calls with a virtual Linux, so it needs only standard C and runs
-// on any host.
+// The release build needs Linux or FreeBSD.  They share the POSIX calls
+// and differ only in the mount table (/proc vs. getfsstat), the path of the
+// executable (/proc/self/exe vs. sysctl) and mmap flags.  The test build
+// (-DTEST) replaces the system calls with a virtual Linux, so it needs only
+// standard C and runs on any host.
 
 #if defined(TEST)
 #include <setjmp.h>
@@ -5421,10 +5424,16 @@ enum : i32 {
     EROFS = 30, ENAMETOOLONG = 36, ENOTEMPTY = 39, ELOOP = 40, EDQUOT = 122,
 };
 
-#elif defined(__linux)
+#elif defined(__linux) || defined(__FreeBSD__)
 // The core's basename(Str) must not collide with the libc declaration
 // pulled in below; nothing here calls the libc one.
 #define basename libc_basename
+#if defined(__FreeBSD__)
+#include <sys/param.h>
+#include <sys/ucred.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
@@ -5441,13 +5450,14 @@ enum : i32 {
 #undef basename
 
 #else
-#error "unsupported platform: trash needs Linux (any host can build -DTEST)"
+#error "unsupported platform: trash needs Linux or FreeBSD (any host can build -DTEST)"
 #endif
 
-// The mount table, from /proc/self/mounts and /proc/filesystems.  This sits
-// above the -DTEST split, so both builds share it: it reads through os_open
-// and os_read, which in the test build serve the virtual OS's /proc files,
-// and the suite tests the parsing.
+#if defined(TEST) || defined(__linux)
+// The Linux mount table, from /proc/self/mounts and /proc/filesystems.
+// This sits above the -DTEST split, so both builds share it: it reads
+// through os_open and os_read, which in the test build serve the virtual
+// OS's /proc files, and the suite tests the parsing.
 
 static Str trimspace(Str s)
 {
@@ -5549,9 +5559,10 @@ static Mount *os_mounts(Os *os, Arena *a, Arena scratch, b32 *ok)
     *ok = 1;
     return head;
 }
+#endif  // TEST || __linux
 
 // The core's OS_E codes as errno values, shared by both builds: <errno.h>
-// names them for Linux, the enum above for the virtual Linux.
+// names them for the real system, the enum above for the virtual Linux.
 static i32 os_errnum(Os *, i32 code)
 {
     switch (code) {
@@ -5569,10 +5580,10 @@ static i32 os_errnum(Os *, i32 code)
 }
 
 #ifndef TEST
-// The Linux platform implementations.  With -DTEST the whole region below is
-// replaced by a virtual operating system plus the conformance suite; the core
-// above, and the shared os_mounts and os_errnum just above, compile
-// identically either way.
+// The Linux and FreeBSD platform implementations.  With -DTEST the whole
+// region below is replaced by a virtual operating system plus the
+// conformance suite; the core above, and the shared os_mounts (Linux's) and
+// os_errnum just above, compile identically either way.
 
 // A NUL-terminated copy of a path in scratch, for the raw calls.
 static char *cstr(Arena *scratch, Str path)
@@ -5729,7 +5740,7 @@ static b32 os_unlinkat(Os *, i32 dirfd, Arena scratch, Str name, b32 isdir)
 
 static b32 os_fchmod(Os *, i32 fd, u32 mode)
 {
-    return !fchmod(fd, mode);
+    return !fchmod(fd, (mode_t)mode);   // FreeBSD's mode_t is 16 bits
 }
 
 static b32 os_utimens(Os *, Arena scratch, Str path, Stat *st)
@@ -5762,7 +5773,7 @@ static b32 os_readlink(Os *, Arena *a, Str path, Str *out)
 
 static b32 os_mkdir(Os *, Arena scratch, Str path, u32 mode)
 {
-    return !mkdir(cstr(&scratch, path), mode);
+    return !mkdir(cstr(&scratch, path), (mode_t)mode);
 }
 
 static b32 os_unlink(Os *, Arena scratch, Str path)
@@ -5772,7 +5783,7 @@ static b32 os_unlink(Os *, Arena scratch, Str path)
 
 static b32 os_chmod(Os *, Arena scratch, Str path, u32 mode)
 {
-    return !chmod(cstr(&scratch, path), mode);
+    return !chmod(cstr(&scratch, path), (mode_t)mode);
 }
 
 static b32 os_rmdir(Os *, Arena scratch, Str path)
@@ -5909,11 +5920,20 @@ static Str os_selfexe(Os *os, Arena *a)
 {
     enum { CAP = 1 << 12 };
     u8 *buf = new(a, CAP, u8);
+#if defined(__FreeBSD__)
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    uz  len   = CAP;
+    if (sysctl(mib, countof(mib), buf, &len, 0, 0) || len < 2) {
+        return os->name;
+    }
+    return span(buf, buf + len - 1);   // len counts the terminator
+#else
     iz r = readlink("/proc/self/exe", (char *)buf, CAP);
     if (r < 0) {
         return os->name;
     }
     return span(buf, buf + r);
+#endif
 }
 
 static Str os_getcwd(Os *, Arena *a)
@@ -5941,6 +5961,40 @@ static u64 os_rand(Os *os)
     return x;
 }
 
+#if defined(__FreeBSD__)
+// The mount table from getfsstat(2), as psutil reads it.  psutil ignores
+// disk_partitions(all=False) on the BSDs (psutil issue #906) and lists
+// every mount, so each one counts as physical.
+static Mount *os_mounts(Os *, Arena *a, Arena scratch, b32 *ok)
+{
+    *ok = 0;
+    int n = getfsstat(0, 0, MNT_NOWAIT);
+    if (n < 0) {
+        return 0;
+    }
+    n += 16;   // room for mounts that appear between the two calls
+    struct statfs *fs = new(&scratch, n, struct statfs);
+    n = getfsstat(fs, (long)((uz)n * sizeof(*fs)), MNT_NOWAIT);
+    if (n < 0) {
+        return 0;
+    }
+
+    Mount  *head = 0;
+    Mount **tail = &head;
+    for (int i = 0; i < n; i++) {
+        Mount *m    = new(a, 1, Mount);
+        m->dev      = clone(a, import((u8 *)fs[i].f_mntfromname));
+        m->path     = clone(a, import((u8 *)fs[i].f_mntonname));
+        m->type     = clone(a, import((u8 *)fs[i].f_fstypename));
+        m->physical = 1;
+        *tail = m;
+        tail  = &m->next;
+    }
+    *ok = 1;
+    return head;
+}
+#endif
+
 // The entry point: one memory block split into the two arenas.
 
 static i32 cmd_put(Ctx *c, iz argc, Str *argv);
@@ -5954,12 +6008,16 @@ int main(int argc, char **av)
 {
     // Address space only: pages are committed as the arenas touch them, so
     // a large reservation costs nothing and lets huge trash cans fit.  A
-    // smaller one is the fallback where address space is scarce.
+    // smaller one is the fallback where address space is scarce.  FreeBSD
+    // has no MAP_NORESERVE: it reserves no swap for anonymous memory anyway.
+    i32 flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
     iz    cap = (iz)1 << 32;
     byte *mem = MAP_FAILED;
     while (cap >= (iz)1 << 28) {
-        mem = mmap(0, (uz)cap, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        mem = mmap(0, (uz)cap, PROT_READ | PROT_WRITE, flags, -1, 0);
         if (mem != MAP_FAILED) {
             break;
         }
@@ -6000,7 +6058,7 @@ int main(int argc, char **av)
 #else  // TEST
 
 // The virtual operating system, plus the conformance suite that runs against
-// it.  This region implements the same os_* prototype table as the Linux
+// it.  This region implements the same os_* prototype table as the platform
 // layer would, so the core under test is byte-for-byte the shipping code.
 // The exceptions are shared with the Linux layer: os_mounts parses the
 // virtual /proc/self/mounts and /proc/filesystems files the sandbox writes,
