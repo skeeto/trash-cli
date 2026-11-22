@@ -29,8 +29,10 @@ If the install was system-wide:
 ## Testing
 
 The tests create no files and do not touch the file system: they run the
-commands against a virtual operating system, so the Linux platform layer at
-the bottom of `trash.c` is exercised only by real use.
+commands against a virtual operating system, so the system calls of the
+Linux platform layer at the bottom of `trash.c` are exercised only by real
+use. Its mount table parsing is shared with the virtual OS, which serves
+it virtual `/proc` files, so the suite tests that part.
 
     $ make check
 

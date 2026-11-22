@@ -47,12 +47,12 @@ typedef size_t    uz;
 #define xcpy(d, s, n) __builtin_memcpy(d, s, n)
 #define maxof(t)   ((t)-1 < 1 ? (((t)1 << (sizeof(t)*8 - 2)) - 1)*2 + 1 : (t)-1)
 
-// Linux errno values the core branches on; <errno.h> is included only in
-// the platform layer below, so the core names them itself.
+// The errno codes the core branches on.  These are not errno values: the
+// core carries the platform's own numbers (messages show them as "[Errno N]"
+// like Python on that system) and compares them with os_errnum(os, OS_E...).
 enum : i32 {
-    EPERM = 1, ENOENT = 2, EINTR = 4, EACCES = 13, EEXIST = 17, EXDEV = 18,
-    ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENOSPC = 28, EROFS = 30,
-    ENAMETOOLONG = 36, ENOTEMPTY = 39, ELOOP = 40, EDQUOT = 122,
+    OS_EPERM, OS_ENOENT, OS_EACCES, OS_EEXIST, OS_EINVAL, OS_ENOSPC,
+    OS_EROFS, OS_ENAMETOOLONG, OS_EDQUOT,
 };
 
 
@@ -107,6 +107,15 @@ struct User {
     i32   uid;
 };
 
+typedef struct Mount Mount;
+struct Mount {
+    Mount *next;
+    Str    dev;       // the mounted source: /dev/sda1, tmpfs, host:/export
+    Str    path;      // the mount point, decoded
+    Str    type;      // the filesystem type: ext4, nfs4, fuse.sshfs
+    b32    physical;  // listed by psutil.disk_partitions() (all=False)
+};
+
 enum : i32 { ACCESS_F = 0, ACCESS_X = 1, ACCESS_W = 2, ACCESS_R = 4 };
 
 // The platform object: one per process, owned by the layer at the bottom.
@@ -120,6 +129,7 @@ struct Os {
 typedef struct Arena Arena;
 
 // Platform API — implemented by the Linux layer at the bottom of this file.
+// A port to another system implements these; the core names no system files.
 
 // Terminate the process (the core flushes its outputs first).
 [[noreturn]] static void  os_exit(Os *, i32 status);
@@ -156,6 +166,9 @@ static User               *os_users(Os *, Arena *a);
 // A directory's entries in readdir order, built in *a; *ok is 0 only on
 // failure (an empty directory yields no entries with *ok set to 1).
 static DirEnt             *os_listdir(Os *, Arena *a, Str path, b32 *ok);
+// The system mount table in its order, built in *a, with scratch holding
+// the raw table; *ok is 0 only when the table cannot be read.
+static Mount              *os_mounts(Os *, Arena *a, Arena scratch, b32 *ok);
 // Directory-relative calls for walking a tree without following symlinks.
 // A dirfd of OS_CWD resolves name like a plain path, as AT_FDCWD does.
 enum : i32 { OS_CWD = -100 };
@@ -174,7 +187,10 @@ static b32                os_fchmod(Os *, i32 fd, u32 mode);
 static b32                os_utimens(Os *, Arena scratch, Str path, Stat *st);
 // The entries of a directory opened by os_opendirat, built in *a.
 static DirEnt             *os_listdirfd(Os *, Arena *a, i32 fd, b32 *ok);
+// The platform's errno from the last failed call.
 static i32                os_errno(Os *);
+// The platform's errno value for an OS_E code.
+static i32                os_errnum(Os *, i32 code);
 // Static error text for an errno; no allocation.
 static Str                os_strerror(Os *, i32 err);
 // This executable's own path, in *a.
@@ -200,6 +216,12 @@ typedef struct Arena {
     os_write(os, 2, os->name.data, os->name.len);
     os_write(os, 2, msg, countof(msg) - 1);
     os_exit(os, 1);
+}
+
+// Whether the platform errno err is the OS_E code.
+static b32 iserr(Os *os, i32 err, i32 code)
+{
+    return err == os_errnum(os, code);
 }
 
 static void *alloc(Arena *a, iz count, iz size, iz align)
@@ -2983,19 +3005,6 @@ static b32 home_trash(Ctx *c, Arena *a, Str *out)
     return 0;
 }
 
-static Str trimspace(Str s)
-{
-    while (s.len && (s.data[0] == ' ' || s.data[0] == '\t'
-                     || s.data[0] == '\r')) {
-        s = cuthead(s, 1);
-    }
-    while (s.len && (s.data[s.len-1] == ' ' || s.data[s.len-1] == '\t'
-                     || s.data[s.len-1] == '\r')) {
-        s = cuttail(s, 1);
-    }
-    return s;
-}
-
 // Upstream's accepted non-physical filesystem types.
 static b32 mountfstype_ok(Str fs)
 {
@@ -3011,34 +3020,10 @@ static b32 mountfstype_ok(Str fs)
     return 0;
 }
 
-// Kernel octal escapes in /proc/self/mounts paths (\040 for a space).
-static Str unescape_mount(Arena *a, Str s)
-{
-    u8 *d = new(a, s.len, u8);
-    iz  n = 0;
-    for (iz i = 0; i < s.len; i++) {
-        u32 v = 0;
-        b32 oct = s.data[i] == '\\' && i + 3 < s.len;
-        for (iz k = 1; oct && k <= 3; k++) {
-            u8 c = s.data[i + k];
-            if (c < '0' || c > '7') {
-                oct = 0;
-            } else {
-                v = v*8 + (u32)(c - '0');
-            }
-        }
-        if (oct) {
-            d[n++] = (u8)v;
-            i += 3;
-        } else {
-            d[n++] = s.data[i];
-        }
-    }
-    return span(d, d + n);
-}
-
 // The volume list: TRASH_VOLUMES when set and non-empty, otherwise the
-// system mount table filtered to real filesystems (spec 4.4).
+// system mount table filtered to real filesystems (spec 4.4): the mounts
+// whose type some physical mount has (psutil.disk_partitions()), upstream's
+// accepted non-physical types, and a tmpfs /tmp.
 static Strs volumes_list(Ctx *c, Arena *a, Arena scratch)
 {
     Str env = os_getenv(c->os, S("TRASH_VOLUMES"));
@@ -3053,86 +3038,40 @@ static Strs volumes_list(Ctx *c, Arena *a, Arena scratch)
         }
         return (Strs){v, n};
     }
-    Str content;
-    if (!readall(c->os, a, S("/proc/self/mounts"), &content)) {
-        return (Strs){};
+    b32    ok     = 0;   // an unreadable table lists no mounts: no volumes
+    Mount *mounts = os_mounts(c->os, a, scratch, &ok);
+    iz     nm     = 0;
+    for (Mount *m = mounts; m; m = m->next) {
+        nm++;
     }
-    iz  nlines = 1;
-    for (iz i = 0; i < content.len; i++) {
-        nlines += content.data[i] == '\n';
-    }
-    Str *v = new(a, nlines, Str);
-    iz  n  = 0;
+    Str *v = new(a, nm, Str);
+    iz   n = 0;
 
     // Mount points seen so far: an open-addressed table of indexes into v,
     // one more than the index so that zero means an empty slot.
     iz  tcap = 2;
-    while (tcap < nlines*2) {
+    while (tcap < nm*2) {
         tcap *= 2;
     }
     iz *seen = new(a, tcap, iz);
 
-    // The mount table, split into fields.
-    Str *devs = new(&scratch, nlines, Str);
-    Str *mnts = new(&scratch, nlines, Str);
-    Str *fss  = new(&scratch, nlines, Str);
-    iz   nm   = 0;
-    for (Cut lc = {.tail=content, .ok=1}; lc.ok;) {
-        lc       = cut(lc.tail, '\n');
-        Str line = lc.head;
-        Cut f    = {.tail=line, .ok=1};
-        Str fields[4] = {};
-        iz  nf   = 0;
-        while (f.ok && nf < 4) {
-            f = cut(f.tail, ' ');
-            if (f.head.len) {
-                fields[nf++] = f.head;
-            }
-        }
-        if (nf < 3) {
-            continue;
-        }
-        devs[nm] = unescape_mount(&scratch, fields[0]);
-        mnts[nm] = unescape_mount(a, fields[1]);
-        fss[nm]  = fields[2];
-        nm++;
-    }
-
-    // Physical filesystem types, as psutil.disk_partitions() finds them:
-    // the types /proc/filesystems lists without "nodev", plus zfs, that
-    // some mount with a device uses.  Without /proc/filesystems, a device
-    // under /dev stands in.
-    Str  fslist;
-    b32  haveproc = readall(c->os, &scratch, S("/proc/filesystems"), &fslist);
-    Str *phys     = new(&scratch, nm + 1, Str);
-    iz   nphys    = 0;
-    for (iz m = 0; m < nm; m++) {
-        b32 physical = 0;
-        if (!haveproc) {
-            physical = startswith(devs[m], S("/dev/"))
-                    || equals(fss[m], S("zfs"));
-        } else if (devs[m].len && !equals(devs[m], S("none"))) {
-            for (Cut lc = {.tail=fslist, .ok=1}; lc.ok && !physical;) {
-                lc = cut(lc.tail, '\n');
-                Cut w = cut(lc.head, '\t');
-                Str nodev = trimspace(w.head);
-                Str type  = trimspace(w.ok ? w.tail : w.head);
-                physical  = equals(type, fss[m])
-                         && (!nodev.len || !w.ok || equals(type, S("zfs")));
-            }
-        }
+    // Physical filesystem types: those of the mounts the platform marks
+    // physical, once each.
+    Str *phys  = new(&scratch, nm, Str);
+    iz   nphys = 0;
+    for (Mount *m = mounts; m; m = m->next) {
         b32 dup = 0;
         for (iz k = 0; k < nphys && !dup; k++) {
-            dup = equals(phys[k], fss[m]);
+            dup = equals(phys[k], m->type);
         }
-        if (physical && !dup) {
-            phys[nphys++] = fss[m];
+        if (m->physical && !dup) {
+            phys[nphys++] = m->type;
         }
     }
 
-    for (iz m = 0; m < nm; m++) {
-        Str mnt  = mnts[m];
-        Str fs   = fss[m];
+    for (Mount *m = mounts; m; m = m->next) {
+        Str mnt  = m->path;
+        Str fs   = m->type;
         b32 keep = mountfstype_ok(fs)
                 || (equals(fs, S("tmpfs")) && equals(mnt, S("/tmp")));
         for (iz k = 0; k < nphys && !keep; k++) {
@@ -3313,7 +3252,7 @@ static b32 rmtree_fd(Ctx *c, Arena scratch, i32 fd, Stat *want)
         Arena tc = t;   // fresh: past ents, so children cannot clobber them
         Stat es  = {};
         if (!os_lstatat(os, fd, tc, e->name, &es)) {
-            if (os_errno(os) == ENOENT) {
+            if (iserr(os, os_errno(os), OS_ENOENT)) {
                 continue;
             }
             return 0;
@@ -3333,7 +3272,7 @@ static b32 rmtree_fd(Ctx *c, Arena scratch, i32 fd, Stat *want)
                 return 0;
             }
         } else if (!os_unlinkat(os, fd, tc, e->name, 0)
-                   && os_errno(os) != ENOENT) {
+                   && !iserr(os, os_errno(os), OS_ENOENT)) {
             return 0;
         }
     }
@@ -3346,7 +3285,7 @@ static b32 rmtree(Ctx *c, Arena scratch, Str path)
     Os *os = c->os;
     Stat st = {};
     if (!os_stat(os, scratch, path, 0, &st)) {
-        return os_errno(os) == ENOENT;   // gone is gone
+        return iserr(os, os_errno(os), OS_ENOENT);   // gone is gone
     }
     if (st.kind != KIND_DIR) {
         return os_unlink(os, scratch, path);
@@ -3367,8 +3306,7 @@ static b32 remove_path(Ctx *c, Arena scratch, Str path)
     if (os_unlink(c->os, scratch, path)) {
         return 1;
     }
-    i32 err = os_errno(c->os);
-    if (err == ENOENT) {
+    if (iserr(c->os, os_errno(c->os), OS_ENOENT)) {
         return 1;
     }
     return rmtree(c, scratch, path);
@@ -3481,7 +3419,7 @@ static b32 copy_path(Ctx *c, Arena *a, Arena scratch, Str src, Str dst,
         *preason = concat(a, concat(a, S("`"), src), S("` is a named pipe"));
         return 0;
     default:
-        *preason = errtext(a, os, EINVAL, src);
+        *preason = errtext(a, os, os_errnum(os, OS_EINVAL), src);
         return 0;
     }
 }
@@ -3600,7 +3538,7 @@ static i32 makedirs(Ctx *c, Arena scratch, Str path, u32 mode, i32 *perr,
         return 0;
     }
     i32 err = os_errno(c->os);
-    if (err == EEXIST) {
+    if (iserr(c->os, err, OS_EEXIST)) {
         Stat st = {};
         if (os_stat(c->os, scratch, path, 1, &st) && st.kind == KIND_DIR) {
             return 0;
@@ -3609,7 +3547,7 @@ static i32 makedirs(Ctx *c, Arena scratch, Str path, u32 mode, i32 *perr,
         *epath = path;
         return -1;
     }
-    if (err == ENOENT) {
+    if (iserr(c->os, err, OS_ENOENT)) {
         Str d = dirname(path);
         if (!equals(d, path) && !equals(d, S("."))) {
             if (makedirs(c, scratch, d, 0777, perr, epath)) {
@@ -3619,7 +3557,7 @@ static i32 makedirs(Ctx *c, Arena scratch, Str path, u32 mode, i32 *perr,
                 return 0;
             }
             err = os_errno(c->os);
-            if (err == EEXIST) {
+            if (iserr(c->os, err, OS_EEXIST)) {
                 Stat st = {};
                 if (os_stat(c->os, scratch, path, 1, &st)
                     && st.kind == KIND_DIR) {
@@ -3728,13 +3666,14 @@ static i32 write_trashinfo(Ctx *c, Arena *a, Arena scratch, Str trashdir,
         } else {
             err = os_errno(c->os);
         }
-        if (err == EACCES || err == EPERM || err == ENOSPC || err == EDQUOT
-            || err == EROFS) {
+        if (iserr(c->os, err, OS_EACCES) || iserr(c->os, err, OS_EPERM)
+            || iserr(c->os, err, OS_ENOSPC) || iserr(c->os, err, OS_EDQUOT)
+            || iserr(c->os, err, OS_EROFS)) {
             *preason = concat(a, S("failed to create trashinfo file: "),
                               errtext(a, c->os, err, infopath));
             return -1;
         }
-        toolong |= err == ENAMETOOLONG;
+        toolong |= iserr(c->os, err, OS_ENAMETOOLONG);
         if (debug) {
             Str m = concat(a, S("attempt for creating "), infopath);
             putlog(c, a, concat(a, m, S(" failed.")));
@@ -3800,7 +3739,7 @@ static b32 trash_rename(Ctx *c, Arena scratch, Str from, Str to, Stat *st)
         return 1;
     }
     u32 old = st->mode;
-    if (os_errno(c->os) != EACCES || st->kind != KIND_DIR || (old & 0200)) {
+    if (!iserr(c->os, os_errno(c->os), OS_EACCES) || st->kind != KIND_DIR || (old & 0200)) {
         return 0;
     }
     if (!os_chmod(c->os, scratch, from, old | 0200)) {
@@ -4346,7 +4285,7 @@ static i32 list_entries(Ctx *c, Arena *, Arena scratch, Scan scan,
                 if (!os_stat(os, te, backup, 1, &bs)) {
                     i32 err = os_errno(os);
                     Stat ls = {};
-                    if (err == ENOENT && os_stat(os, te, backup, 0, &ls)
+                    if (iserr(os, err, OS_ENOENT) && os_stat(os, te, backup, 0, &ls)
                         && ls.kind == KIND_LINK) {
                         bs.size = 0;
                     } else {
@@ -4452,11 +4391,18 @@ static i32 cmd_list(Ctx *c, iz argc, Str *argv)
         Str env = os_getenv(c->os, S("TRASH_VOLUMES"));
         print(c->out, S("TRASH_VOLUMES: "));
         say(c, c->out, env.data ? env : S("(unset)"));
-        Str content;
-        if (readall(c->os, a, S("/proc/self/mounts"), &content)) {
+        b32    ok     = 0;
+        Mount *mounts = os_mounts(c->os, a, c->scratch, &ok);
+        if (ok) {
             say(c, c->out, S("mounts:"));
-            print(c->out, content);
-            print(c->out, S("\n"));
+            for (Mount *m = mounts; m; m = m->next) {
+                print(c->out, m->physical ? S("physical ") : S("virtual "));
+                print(c->out, m->dev);
+                print(c->out, S(" "));
+                print(c->out, m->path);
+                print(c->out, S(" "));
+                say(c, c->out, m->type);
+            }
         }
         Strs vols = volumes_list(c, a, c->scratch);
         say(c, c->out, S("selected volumes:"));
@@ -5478,10 +5424,135 @@ typedef struct {
 #include <unistd.h>
 #undef basename
 
+// The mount table, from /proc/self/mounts and /proc/filesystems.  This sits
+// above the -DTEST split, so both builds share it: it reads through os_open
+// and os_read, which in the test build serve the virtual OS's /proc files,
+// and the suite tests the parsing.
+
+static Str trimspace(Str s)
+{
+    while (s.len && (s.data[0] == ' ' || s.data[0] == '\t'
+                     || s.data[0] == '\r')) {
+        s = cuthead(s, 1);
+    }
+    while (s.len && (s.data[s.len-1] == ' ' || s.data[s.len-1] == '\t'
+                     || s.data[s.len-1] == '\r')) {
+        s = cuttail(s, 1);
+    }
+    return s;
+}
+
+// Kernel octal escapes in /proc/self/mounts paths (\040 for a space).
+static Str unescape_mount(Arena *a, Str s)
+{
+    u8 *d = new(a, s.len, u8);
+    iz  n = 0;
+    for (iz i = 0; i < s.len; i++) {
+        u32 v = 0;
+        b32 oct = s.data[i] == '\\' && i + 3 < s.len;
+        for (iz k = 1; oct && k <= 3; k++) {
+            u8 c = s.data[i + k];
+            if (c < '0' || c > '7') {
+                oct = 0;
+            } else {
+                v = v*8 + (u32)(c - '0');
+            }
+        }
+        if (oct) {
+            d[n++] = (u8)v;
+            i += 3;
+        } else {
+            d[n++] = s.data[i];
+        }
+    }
+    return span(d, d + n);
+}
+
+// Whether psutil.disk_partitions() lists a mount on Linux: one with a
+// device whose type /proc/filesystems lists without "nodev", or zfs.
+// Without /proc/filesystems, a device under /dev stands in.
+static b32 linux_physical(Str dev, Str type, Str fslist, b32 havefs)
+{
+    if (!havefs) {
+        return startswith(dev, S("/dev/")) || equals(type, S("zfs"));
+    }
+    if (!dev.len || equals(dev, S("none"))) {
+        return 0;
+    }
+    for (Cut lc = {.tail=fslist, .ok=1}; lc.ok;) {
+        lc = cut(lc.tail, '\n');
+        Cut w = cut(lc.head, '\t');
+        Str nodev = trimspace(w.head);
+        Str name  = trimspace(w.ok ? w.tail : w.head);
+        if (equals(name, type)
+            && (!nodev.len || !w.ok || equals(name, S("zfs")))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static Mount *os_mounts(Os *os, Arena *a, Arena scratch, b32 *ok)
+{
+    Str content;
+    if (!readall(os, &scratch, S("/proc/self/mounts"), &content)) {
+        *ok = 0;
+        return 0;
+    }
+    Str fslist = {};
+    b32 havefs = readall(os, &scratch, S("/proc/filesystems"), &fslist);
+
+    Mount  *head = 0;
+    Mount **tail = &head;
+    for (Cut lc = {.tail=content, .ok=1}; lc.ok;) {
+        lc = cut(lc.tail, '\n');
+        Cut f = {.tail=lc.head, .ok=1};
+        Str fields[4] = {};
+        iz  nf = 0;
+        while (f.ok && nf < 4) {
+            f = cut(f.tail, ' ');
+            if (f.head.len) {
+                fields[nf++] = f.head;
+            }
+        }
+        if (nf < 3) {
+            continue;
+        }
+        Mount *m    = new(a, 1, Mount);
+        m->dev      = unescape_mount(a, fields[0]);
+        m->path     = unescape_mount(a, fields[1]);
+        m->type     = clone(a, fields[2]);
+        m->physical = linux_physical(m->dev, m->type, fslist, havefs);
+        *tail = m;
+        tail  = &m->next;
+    }
+    *ok = 1;
+    return head;
+}
+
+// The core's OS_E codes as <errno.h> values, shared by both builds: the
+// virtual OS reports errors with the same <errno.h> names.
+static i32 os_errnum(Os *, i32 code)
+{
+    switch (code) {
+    case OS_EPERM:        return EPERM;
+    case OS_ENOENT:       return ENOENT;
+    case OS_EACCES:       return EACCES;
+    case OS_EEXIST:       return EEXIST;
+    case OS_EINVAL:       return EINVAL;
+    case OS_ENOSPC:       return ENOSPC;
+    case OS_EROFS:        return EROFS;
+    case OS_ENAMETOOLONG: return ENAMETOOLONG;
+    case OS_EDQUOT:       return EDQUOT;
+    }
+    affirm(0);
+}
+
 #ifndef TEST
 // The Linux platform implementations.  With -DTEST the whole region below is
 // replaced by a virtual operating system plus the conformance suite; the core
-// above is compiled identically either way.
+// above, and the shared os_mounts and os_errnum just above, compile
+// identically either way.
 
 // A NUL-terminated copy of a path in scratch, for the raw calls.
 static char *cstr(Arena *scratch, Str path)
@@ -5911,6 +5982,9 @@ int main(int argc, char **av)
 // The virtual operating system, plus the conformance suite that runs against
 // it.  This region implements the same os_* prototype table as the Linux
 // layer would, so the core under test is byte-for-byte the shipping code.
+// The exceptions are shared with the Linux layer: os_mounts parses the
+// virtual /proc/self/mounts and /proc/filesystems files the sandbox writes,
+// and os_errnum maps the core's codes to the <errno.h> values used here.
 // State lives in one arena rewound between tests: O(1) reset.
 
 #include <setjmp.h>
@@ -7088,14 +7162,19 @@ static void vsymlink(char *target, char *path)
     vattach(parent, n);
 }
 
-static void vfifo(char *path)
+static void vspecial(char *path, i32 kind)
 {
     Str p = import((u8 *)path);
     Str dir, base;
     CK(vsplit(p, &dir, &base));
     VNode *parent = vmknode(dir);
     CK(!vfindin(parent, base));
-    vattach(parent, vnewnode(KIND_FIFO, 0644, base));
+    vattach(parent, vnewnode(kind, 0644, base));
+}
+
+static void vfifo(char *path)
+{
+    vspecial(path, KIND_FIFO);
 }
 
 static void vchmod(char *path, u32 mode)
@@ -7620,6 +7699,8 @@ static void newsandbox(void)
     X(put_by_root_directly_under_root) \
     X(realpath_of_root_is_root) \
     X(volumes_follow_psutil_physical_types) \
+    X(debug_volumes_lists_mount_table) \
+    X(volumes_empty_when_mount_table_unreadable) \
     X(empty_days_cutoff_overflow_is_out_of_range) \
     X(rmtree_does_not_follow_symlinked_children) \
     X(empty_zero_days_counts_the_clocks_fraction) \
@@ -7644,6 +7725,7 @@ static void newsandbox(void)
     X(put_hard_info_error_is_reported) \
     X(put_move_error_reports_the_copy_failure) \
     X(put_across_devices_copies_and_removes) \
+    X(put_socket_across_devices_is_invalid) \
     X(put_vv_shows_each_candidates_volume) \
     X(put_root_volume_paths_have_no_double_slash) \
     X(put_empty_trash_dir_and_force_volume_are_unset) \
@@ -10062,6 +10144,17 @@ static void test_put_across_devices_copies_and_removes(void)
     CK_S(vlinkto("/xdg/Trash/files/lnk"), S("/target"));
 }
 
+static void test_put_socket_across_devices_is_invalid(void)
+{
+    // The copy fallback cannot copy a socket: EINVAL, as the core builds it.
+    addmount("/vol", 2);
+    vspecial("/vol/sock", KIND_SOCK);
+    Res r = tput("--force-volume", "/", "/vol/sock");
+    CK(r.exit != 0);
+    CK_HAS(r.err, "[Errno 22] Invalid argument: '/vol/sock'");
+    ck_kind("/vol/sock", KIND_SOCK);
+}
+
 static void test_put_vv_shows_each_candidates_volume(void)
 {
     addmount("/vol", 2);
@@ -11628,6 +11721,51 @@ static void test_volumes_follow_psutil_physical_types(void)
     Res r = tlist("--volumes");
     CK_EQ(r.exit, 0);
     CK_S(r.out, S("/\n/data\n/nodevext4\n/win\n/merged\n/tmp\n"));
+}
+
+static void test_debug_volumes_lists_mount_table(void)
+{
+    // --debug-volumes shows os_mounts' decoded table with each mount's
+    // physical/virtual class, then the volumes selected from it.
+    envdel("TRASH_VOLUMES");
+    vwrite("/proc/filesystems",
+           "nodev\tsysfs\nnodev\ttmpfs\n\text4\nnodev\tzfs\n");
+    vwriter("/proc/self/mounts", S(
+        "/dev/vda / ext4 rw 0 0\n"
+        "sysfs /sys sysfs rw 0 0\n"
+        "tank/data /data zfs rw 0 0\n"
+        "none /nodev ext4 rw 0 0\n"
+        "/dev/vdb /mnt/my\\040docs ext4 rw 0 0\n"
+        "tmpfs /run tmpfs rw 0 0\n"), 0444);
+    Res r = tlist("--debug-volumes");
+    CK_EQ(r.exit, 0);
+    CK_S(r.err, S(""));
+    CK_S(r.out, S(
+        "TRASH_VOLUMES: (unset)\n"
+        "mounts:\n"
+        "physical /dev/vda / ext4\n"
+        "virtual sysfs /sys sysfs\n"
+        "physical tank/data /data zfs\n"
+        "virtual none /nodev ext4\n"
+        "physical /dev/vdb /mnt/my docs ext4\n"
+        "virtual tmpfs /run tmpfs\n"
+        "selected volumes:\n"
+        "/\n"
+        "/data\n"
+        "/nodev\n"
+        "/mnt/my docs\n"));
+}
+
+static void test_volumes_empty_when_mount_table_unreadable(void)
+{
+    envdel("TRASH_VOLUMES");
+    vchmod("/proc/self/mounts", 0);
+    Res r = tlist("--volumes");
+    CK_EQ(r.exit, 0);
+    CK_S(r.out, S(""));
+    r = tlist("--debug-volumes");
+    CK_EQ(r.exit, 0);
+    CK_S(r.out, S("TRASH_VOLUMES: (unset)\nselected volumes:\n"));
 }
 
 static void test_empty_days_cutoff_overflow_is_out_of_range(void)
