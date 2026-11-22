@@ -12,7 +12,8 @@
 //   cc -g3 -std=c23 -Wall -Wextra -Wconversion -Wno-sign-conversion
 //     -fsanitize=undefined -fsanitize-trap -o trash-put trash.c
 //
-// Test build (the conformance suite against a virtual OS; see the Makefile's
+// Test build (the conformance suite against a virtual Linux; needs only
+// standard C, so it builds and runs on any host; see the Makefile's
 // trash-test and check targets):
 //   cc -std=c23 -O2 -Wall -Wextra -Wconversion -DTEST -o trash-test trash.c
 //
@@ -5401,11 +5402,26 @@ typedef struct {
 }
 
 // The Linux platform layer.
+//
+// The release build needs Linux.  The test build (-DTEST) replaces the
+// system calls with a virtual Linux, so it needs only standard C and runs
+// on any host.
 
-#if !defined(__linux)
-#error "unsupported platform: trash needs Linux"
-#else
+#if defined(TEST)
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
 
+// The virtual Linux's errno values: Linux's numbers whatever the host's
+// are, so "[Errno N]" messages come out the same everywhere.  No header
+// above defines these names; <errno.h> is never included here.
+enum : i32 {
+    EPERM = 1, ENOENT = 2, EBADF = 9, EACCES = 13, EEXIST = 17, EXDEV = 18,
+    ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23, ENOSPC = 28,
+    EROFS = 30, ENAMETOOLONG = 36, ENOTEMPTY = 39, ELOOP = 40, EDQUOT = 122,
+};
+
+#elif defined(__linux)
 // The core's basename(Str) must not collide with the libc declaration
 // pulled in below; nothing here calls the libc one.
 #define basename libc_basename
@@ -5423,6 +5439,10 @@ typedef struct {
 #include <time.h>
 #include <unistd.h>
 #undef basename
+
+#else
+#error "unsupported platform: trash needs Linux (any host can build -DTEST)"
+#endif
 
 // The mount table, from /proc/self/mounts and /proc/filesystems.  This sits
 // above the -DTEST split, so both builds share it: it reads through os_open
@@ -5530,8 +5550,8 @@ static Mount *os_mounts(Os *os, Arena *a, Arena scratch, b32 *ok)
     return head;
 }
 
-// The core's OS_E codes as <errno.h> values, shared by both builds: the
-// virtual OS reports errors with the same <errno.h> names.
+// The core's OS_E codes as errno values, shared by both builds: <errno.h>
+// names them for Linux, the enum above for the virtual Linux.
 static i32 os_errnum(Os *, i32 code)
 {
     switch (code) {
@@ -5984,11 +6004,8 @@ int main(int argc, char **av)
 // layer would, so the core under test is byte-for-byte the shipping code.
 // The exceptions are shared with the Linux layer: os_mounts parses the
 // virtual /proc/self/mounts and /proc/filesystems files the sandbox writes,
-// and os_errnum maps the core's codes to the <errno.h> values used here.
+// and os_errnum maps the core's codes to the virtual errno values.
 // State lives in one arena rewound between tests: O(1) reset.
-
-#include <setjmp.h>
-#include <stdarg.h>
 
 typedef struct VNode VNode;
 struct VNode {
@@ -11951,15 +11968,20 @@ static void test_symlink_to_mount_point_is_not_a_volume(void)
 
 // -- the runner ------------------------------------------------------------------------
 
+// One test in a fresh sandbox; a failed check longjmps back here.
+static void runtest(void (*fn)(void))
+{
+    if (setjmp(testjmp)) {
+        return;   // reported by vfail
+    }
+    newsandbox();
+    fn();
+}
+
 int main(int argc, char **argv)
 {
     enum { CAP = 1 << 28 };
-    byte *mem = mmap(0, CAP, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
-        fprintf(stderr, "trash_test: out of memory\n");
-        return 1;
-    }
+    static byte mem[CAP];   // zero pages: committed only as tests touch them
     vosos = (Os){.name = S("trash-test"), .rng = 1};
 
     Str filter = {};
@@ -11984,19 +12006,14 @@ int main(int argc, char **argv)
         // O(1) reset: the front third is the virtual OS arena, the middle
         // third is perm, the last third is scratch.
         v = &vosobj;
-        memset(v, 0, sizeof *v);
+        xset(v, 0, sizeof *v);
         v->fs = (Arena){&vosos, mem, mem + CAP/3};
         permspace   = (Arena){&vosos, mem + CAP/3, mem + CAP/3*2};
         scratchspace = (Arena){&vosos, mem + CAP/3*2, mem + CAP};
         gperm = &permspace;
         gscratch = &scratchspace;
 
-        if (setjmp(testjmp)) {
-            // reported by vfail
-        } else {
-            newsandbox();
-            tests[k].fn();
-        }
+        runtest(tests[k].fn);
         if (gverbose && nfailed == before) {
             printf("ok  %.*s\n", (i32)curtest.len, (char *)curtest.data);
         }
@@ -12007,5 +12024,3 @@ int main(int argc, char **argv)
 }
 
 #endif  // TEST
-
-#endif  // __linux

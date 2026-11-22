@@ -36,6 +36,10 @@ it virtual `/proc` files, so the suite tests that part.
 
     $ make check
 
+The test build needs only a C23 compiler and the standard C library, so
+the suite also runs on hosts other than Linux, such as macOS, the BSDs, or
+Windows with Mingw-w64.
+
 ## Upstream bugs fixed/avoided
 
 1. **`trash-restore --sort none` works**: it keeps the scan order and exits 0
